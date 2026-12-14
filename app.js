@@ -59,6 +59,12 @@ const DEFAULTS = {
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
+// Used if GitHub's model list can't be loaded from the app.
+const GITHUB_FALLBACK = [
+  ['openai/gpt-4.1', 'OpenAI GPT-4.1'], ['openai/gpt-4.1-mini', 'OpenAI GPT-4.1 mini'], ['openai/gpt-4o', 'OpenAI GPT-4o'],
+  ['meta/Llama-4-Scout-17B-16E-Instruct', 'Llama 4 Scout'], ['deepseek/DeepSeek-V3-0324', 'DeepSeek V3'],
+  ['microsoft/Phi-4', 'Phi-4'], ['xai/grok-3-mini', 'Grok 3 mini'],
+];
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
 const CUSTOM_PRESETS = [
   { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
@@ -265,7 +271,15 @@ async function fetchProviderModels(p) {
     }).map(m => mkModel(p, m.id, m.name));
   }
   if (p === 'github') {
-    const j = await getJSON(P.catalog, key);
+    let j;
+    try { j = await getJSON(P.catalog); } // public list: no token, so the browser sends a simpler request
+    catch (e) {
+      if (e.status === 401 || e.status === 403) j = await getJSON(P.catalog, key);
+      else if (classify(e).type === 'network') {
+        // The list address may refuse browser apps. Fall back to GitHub's main chat models.
+        return GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name));
+      } else throw e;
+    }
     return (Array.isArray(j) ? j : j.data || j.models || []).filter(m => {
       const out = m.supported_output_modalities || ['text'];
       return out.includes('text') && !/embed/i.test(m.id) && !(m.tags || []).includes('embeddings');
