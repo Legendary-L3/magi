@@ -1,0 +1,1032 @@
+'use strict';
+/* MAGI — free multi-model AI debate app.
+ * Everything (keys, settings, debates) is stored on this device only.
+ * The app talks directly to each AI provider from the browser. */
+
+// ---------------------------------------------------------------- config
+const PROVIDERS = {
+  google: {
+    name: 'Google AI Studio', short: 'Google',
+    base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    keyUrl: 'https://aistudio.google.com/apikey',
+    how: 'Sign in with a Google account → "Create API key". Free tier, no card.',
+    gives: 'Gemini & Gemma models',
+  },
+  groq: {
+    name: 'Groq', short: 'Groq',
+    base: 'https://api.groq.com/openai/v1',
+    keyUrl: 'https://console.groq.com/keys',
+    how: 'Sign up → API Keys → "Create API Key". Free tier, no card.',
+    gives: 'Llama, OpenAI GPT-OSS, Qwen and more — very fast',
+  },
+  openrouter: {
+    name: 'OpenRouter', short: 'OpenRouter',
+    base: 'https://openrouter.ai/api/v1',
+    keyUrl: 'https://openrouter.ai/keys',
+    how: 'Sign up → Keys → "Create Key". MAGI only uses its $0 models (about 50 free requests a day).',
+    gives: 'DeepSeek, Qwen, Llama, Mistral, GLM and more (free models only)',
+  },
+  mistral: {
+    name: 'Mistral', short: 'Mistral',
+    base: 'https://api.mistral.ai/v1',
+    keyUrl: 'https://console.mistral.ai/api-keys',
+    how: 'Sign up → pick the free "Experiment" plan (phone check) → API Keys.',
+    gives: 'Mistral models (optional)',
+  },
+};
+const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
+const MOD_COLOR = '#b9a3ff';
+const LENGTHS = { short: 150, normal: 250, long: 400 };
+const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
+const DEFAULTS = {
+  keys: { google: '', groq: '', openrouter: '', mistral: '' },
+  autoReplace: false, devil: false, rounds: 3, length: 'normal',
+  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
+};
+
+// ---------------------------------------------------------------- utils
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const fmtDate = t => new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const stripThink = s => String(s || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '').trim();
+
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+function inlineMd(s) {
+  return s.replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+}
+function md(src) {
+  const lines = esc(src).split('\n');
+  let html = '', list = null, para = [], inCode = false, code = [];
+  const flush = () => { if (para.length) { html += '<p>' + inlineMd(para.join('<br>')) + '</p>'; para = []; } };
+  const close = () => { if (list) { html += `</${list}>`; list = null; } };
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, '');
+    if (/^```/.test(line.trim())) {
+      if (inCode) { html += '<pre><code>' + code.join('\n') + '</code></pre>'; code = []; inCode = false; }
+      else { flush(); close(); inCode = true; }
+      continue;
+    }
+    if (inCode) { code.push(raw); continue; }
+    let m;
+    if (!line.trim()) { flush(); close(); continue; }
+    if ((m = line.match(/^\s*(#{1,6})\s+(.*)$/))) { flush(); close(); const l = Math.min(4, m[1].length + 1); html += `<h${l}>${inlineMd(m[2])}</h${l}>`; continue; }
+    if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { flush(); if (list !== 'ul') { close(); html += '<ul>'; list = 'ul'; } html += `<li>${inlineMd(m[1])}</li>`; continue; }
+    if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { flush(); if (list !== 'ol') { close(); html += '<ol>'; list = 'ol'; } html += `<li>${inlineMd(m[1])}</li>`; continue; }
+    if ((m = line.match(/^\s*&gt;\s?(.*)$/))) { flush(); close(); html += `<blockquote>${inlineMd(m[1])}</blockquote>`; continue; }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) { flush(); close(); html += '<hr>'; continue; }
+    close(); para.push(line);
+  }
+  if (inCode) html += '<pre><code>' + code.join('\n') + '</code></pre>';
+  flush(); close();
+  return html;
+}
+
+// ---------------------------------------------------------------- storage
+const DB = (() => {
+  let p;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open('magi', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('debates', { keyPath: 'id' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const run = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('debates', mode);
+      const req = fn(t.objectStore('debates'));
+      t.oncomplete = () => res(req ? req.result : undefined);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return {
+    put: d => run('readwrite', s => s.put(JSON.parse(JSON.stringify(d)))),
+    del: id => run('readwrite', s => s.delete(id)),
+    all: () => run('readonly', s => s.getAll()),
+    clear: () => run('readwrite', s => s.clear()),
+  };
+})();
+
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem('magi.settings') || '{}');
+    return {
+      ...structuredClone(DEFAULTS), ...s,
+      keys: { ...DEFAULTS.keys, ...(s.keys || {}) },
+      seats: Array.isArray(s.seats) && s.seats.length === 4 ? s.seats : [...DEFAULTS.seats],
+    };
+  } catch { return structuredClone(DEFAULTS); }
+}
+const saveSettings = () => localStorage.setItem('magi.settings', JSON.stringify(S.settings));
+function loadCatalog() {
+  try { return JSON.parse(localStorage.getItem('magi.catalog')) || { fetchedAt: 0, providers: {} }; }
+  catch { return { fetchedAt: 0, providers: {} }; }
+}
+const saveCatalog = () => localStorage.setItem('magi.catalog', JSON.stringify(S.catalog));
+
+// ---------------------------------------------------------------- state
+const S = {
+  settings: loadSettings(),
+  catalog: loadCatalog(),
+  tab: 'debate',
+  current: null,     // debate record shown in the Debate tab (null = setup screen)
+  run: null,         // { rec, ctrl, stopped } while a debate is running
+  draft: '',
+  history: [],
+  lastHidden: 0,
+  modalResolve: null,
+};
+
+// ---------------------------------------------------------------- model catalog
+const MAKERS = [
+  [/gpt-oss|^openai\//, 'OpenAI'], [/deepseek/, 'DeepSeek'], [/nemotron|nvidia/, 'NVIDIA'],
+  [/hermes|nousresearch/, 'Nous'], [/dolphin|cognitivecomputations/, 'Dolphin'],
+  [/gemini|gemma|^google\//, 'Google'], [/llama|meta-llama|^meta\//, 'Meta'], [/qwen|qwq|alibaba/, 'Alibaba'],
+  [/mistral|mixtral|magistral|ministral|devstral|codestral|pixtral/, 'Mistral'], [/kimi|moonshot/, 'Moonshot'],
+  [/glm|z-ai|zhipu|thudm/, 'Zhipu'], [/phi-|microsoft/, 'Microsoft'], [/grok|x-ai/, 'xAI'],
+  [/minimax/, 'MiniMax'], [/cohere|command-/, 'Cohere'], [/hunyuan|tencent/, 'Tencent'], [/ernie|baidu/, 'Baidu'],
+  [/granite|ibm/, 'IBM'], [/olmo|allenai/, 'AI2'],
+];
+function makerOf(id) {
+  const s = id.toLowerCase();
+  for (const [re, n] of MAKERS) if (re.test(s)) return n;
+  const org = s.includes('/') ? s.split('/')[0] : s.split(/[-_]/)[0];
+  return org.charAt(0).toUpperCase() + org.slice(1);
+}
+function scoreOf(id) {
+  const s = id.toLowerCase();
+  let sc = 50;
+  const m = s.match(/(\d+(?:\.\d+)?)b(?![a-z])/);
+  if (m) { const b = parseFloat(m[1]); sc += b >= 100 ? 30 : b >= 60 ? 20 : b >= 25 ? 8 : b >= 10 ? 0 : -25; }
+  const bonus = [
+    [/gemini-[\d.]+-flash(?!-lite)/, 45], [/gemini.*flash-lite/, 20], [/gemini-[\d.]+-pro/, 40],
+    [/deepseek.*(r1|v3|chat)/, 45], [/kimi-k2/, 40], [/gpt-oss-120b/, 35], [/gpt-oss-20b/, 10],
+    [/llama-4-maverick/, 30], [/llama-4-scout/, 15], [/llama-3\.3-70b/, 20], [/qwen3/, 20],
+    [/glm-4\.[5-9]/, 35], [/mistral-(large|medium)/, 40], [/mistral-small/, 20], [/magistral-medium/, 30], [/grok/, 30],
+  ];
+  for (const [re, b] of bonus) if (re.test(s)) sc += b;
+  if (/(mini|nano|tiny|lite|instant|small)/.test(s) && !/mistral-small|flash-lite/.test(s)) sc -= 10;
+  if (/(vision|-vl\b|-vl-|coder|codestral|devstral|math|guard|distill)/.test(s)) sc -= 20;
+  if (/(preview|exp)/.test(s)) sc -= 3;
+  return sc;
+}
+function prettyName(id) {
+  let n = id.split('/').pop().replace(/:free$/, '');
+  return n.split(/[-_]/).map(w => /^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+    .replace(/\bGpt\b/, 'GPT').replace(/\bOss\b/, 'OSS');
+}
+const mkModel = (provider, id, name) => ({
+  provider, id, name: (name || prettyName(id)).replace(/\s*\(free\)\s*$/i, ''),
+  maker: makerOf(id), score: scoreOf(id),
+});
+const ref = m => m.provider + '|' + m.id;
+const refName = r => prettyName(String(r).split('|').slice(1).join('|'));
+
+function apiError(status, j, fallback) {
+  if (Array.isArray(j)) j = j[0];
+  let msg = j?.error?.message || (typeof j?.error === 'string' ? j.error : '') || j?.message ||
+    (typeof j?.detail === 'string' ? j.detail : j?.detail ? JSON.stringify(j.detail) : '') || fallback;
+  const raw = j?.error?.metadata?.raw;
+  if (raw && !msg.includes(raw)) msg += ' — ' + raw;
+  const e = new Error(String(msg)); e.status = status; return e;
+}
+async function getJSON(url, key) {
+  const r = await fetch(url, { headers: key ? { Authorization: 'Bearer ' + key } : {} });
+  if (!r.ok) {
+    let j = null; try { j = await r.json(); } catch {}
+    throw apiError(r.status, j, `${r.status} ${r.statusText}`);
+  }
+  return r.json();
+}
+
+async function fetchProviderModels(p) {
+  const P = PROVIDERS[p], key = S.settings.keys[p];
+  if (p === 'openrouter') {
+    const j = await getJSON(P.base + '/models', key);
+    // Check the model list itself; free models are the ones priced at $0.
+    if (key) { // validate the key (the model list itself is public)
+      try { await getJSON(P.base + '/key', key); } catch (e) { if (e.status === 401 || e.status === 403) throw e; }
+    }
+    return (j.data || []).filter(m => {
+      const pr = m.pricing || {};
+      const free = Number(pr.prompt) === 0 && Number(pr.completion) === 0 && Number(pr.request || 0) === 0;
+      const out = m.architecture?.output_modalities || ['text'];
+      return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
+    }).map(m => mkModel(p, m.id, m.name));
+  }
+  const j = await getJSON(P.base + '/models', key);
+  let list = j.data || [];
+  if (p === 'google') {
+    return list.map(m => String(m.id).replace(/^models\//, ''))
+      .filter(id => /^(gemini-[\d.]+-flash|gemma-3)/.test(id) && !/(image|tts|audio|live|embed|native|computer|robotics|thinking|3n|-1b|-4b)/.test(id))
+      .map(id => mkModel(p, id));
+  }
+  if (p === 'groq') {
+    return list.filter(m => m.active !== false && !/(whisper|tts|guard|playai|orpheus|compound|allam|prompt|safeguard)/i.test(m.id))
+      .map(m => mkModel(p, m.id));
+  }
+  if (p === 'mistral') {
+    list = list.filter(m => m.capabilities?.completion_chat !== false && !/(embed|ocr|moderation|saba|voxtral|transcri)/i.test(m.id));
+    const latest = list.filter(m => /-latest$/.test(m.id));
+    const use = latest.length ? latest : list;
+    const seen = new Set();
+    return use.filter(m => !seen.has(m.id) && seen.add(m.id)).map(m => mkModel(p, m.id));
+  }
+  return [];
+}
+
+let refreshing = null;
+function refreshCatalog() {
+  if (refreshing) return refreshing;
+  refreshing = (async () => {
+    const ps = Object.keys(PROVIDERS).filter(p => S.settings.keys[p]);
+    await Promise.all(ps.map(async p => {
+      try {
+        const models = await fetchProviderModels(p);
+        S.catalog.providers[p] = { ok: true, at: Date.now(), models };
+      } catch (e) {
+        const prev = S.catalog.providers[p];
+        S.catalog.providers[p] = { ok: false, at: Date.now(), error: e.message || String(e), models: prev?.models || [] };
+      }
+    }));
+    S.catalog.fetchedAt = Date.now();
+    saveCatalog();
+  })().finally(() => { refreshing = null; });
+  return refreshing;
+}
+const catalogStale = () => Date.now() - (S.catalog.fetchedAt || 0) > CATALOG_MAX_AGE ||
+  Object.keys(PROVIDERS).some(p => S.settings.keys[p] && !S.catalog.providers[p]);
+
+function availableModels() {
+  const out = [];
+  for (const p of Object.keys(PROVIDERS)) if (S.settings.keys[p]) out.push(...(S.catalog.providers[p]?.models || []));
+  return out;
+}
+const findModel = r => availableModels().find(m => ref(m) === r) || null;
+
+/** Rank models: avoid makers already seated, spread load across providers, then best score. */
+function rankModels({ exclude = new Set(), makers = new Set(), providers = {} } = {}) {
+  return availableModels().filter(m => !exclude.has(ref(m))).sort((a, b) =>
+    (makers.has(a.maker) - makers.has(b.maker)) ||
+    ((providers[a.provider] || 0) - (providers[b.provider] || 0)) ||
+    (b.score - a.score));
+}
+
+/** Decide who sits at the table. Pinned models are checked to still be free & listed. */
+function planTable() {
+  const notices = [], seats = [null, null, null, null];
+  const exclude = new Set(), makers = new Set(), prov = {};
+  const take = m => { exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1; };
+  S.settings.seats.forEach((r, i) => {
+    if (r === 'auto') return;
+    const m = findModel(r);
+    if (m) { seats[i] = m; take(m); }
+    else notices.push(`Seat ${i + 1}: ${refName(r)} is no longer available as a free model, so another was picked automatically.`);
+  });
+  seats.forEach((m, i) => {
+    if (m) return;
+    const pick = rankModels({ exclude, makers, providers: prov })[0];
+    if (pick) { seats[i] = pick; take(pick); }
+  });
+  let moderator = null;
+  if (S.settings.moderator !== 'auto') {
+    moderator = findModel(S.settings.moderator);
+    if (!moderator) notices.push(`Moderator: ${refName(S.settings.moderator)} is no longer available, so another was picked automatically.`);
+  }
+  if (!moderator) moderator = rankModels({ exclude })[0] || rankModels()[0] || null;
+  return { seats, moderator, notices };
+}
+
+// ---------------------------------------------------------------- AI calls
+function chat(target, messages, onDelta, runSignal) {
+  const P = PROVIDERS[target.provider];
+  const key = S.settings.keys[target.provider];
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  runSignal?.addEventListener('abort', onAbort);
+  let idle, timedOut = false;
+  const bump = () => { clearTimeout(idle); idle = setTimeout(() => { timedOut = true; ctrl.abort(); }, 120000); };
+  return (async () => {
+    if (!key) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
+    bump();
+    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key };
+    if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
+    const res = await fetch(P.base + '/chat/completions', {
+      method: 'POST', headers, signal: ctrl.signal,
+      body: JSON.stringify({ model: target.id, messages, stream: true, temperature: 0.7 }),
+    });
+    if (!res.ok) {
+      let j = null; try { j = await res.json(); } catch {}
+      throw apiError(res.status, j, `${res.status} ${res.statusText}`);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', full = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bump();
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        let j; try { j = JSON.parse(data); } catch { continue; }
+        if (Array.isArray(j)) j = j[0];
+        if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
+        const d = j.choices?.[0]?.delta?.content;
+        if (d) { full += d; onDelta(d); }
+      }
+    }
+    return full;
+  })().catch(e => {
+    if (timedOut) { const t = new Error('No response for 2 minutes'); t.kind = 'timeout'; throw t; }
+    throw e;
+  }).finally(() => { clearTimeout(idle); runSignal?.removeEventListener('abort', onAbort); });
+}
+
+function classify(e) {
+  const st = e.status || 0, msg = String(e.message || e);
+  let type = 'error';
+  if (e.kind === 'timeout') type = 'timeout';
+  else if (e.kind === 'empty') type = 'empty';
+  else if (st === 429 || st === 402 || st === 413 || /rate.?limit|quota|exhaust|too many requests|limit exceeded|insufficient credits/i.test(msg)) type = 'limit';
+  else if (st === 401 || st === 403) type = 'auth';
+  else if (st === 404 || (st === 400 && /model/i.test(msg) && /(not|invalid|unknown|exist|support|decommission|deprecat)/i.test(msg))) type = 'unavailable';
+  else if (e instanceof TypeError || /network|load failed|failed to fetch/i.test(msg)) type = 'network';
+  const labels = {
+    limit: 'hit its usage limit', unavailable: 'is no longer available', auth: 'was refused (API key problem)',
+    network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
+  };
+  return { type, label: labels[type], detail: msg.slice(0, 400) };
+}
+
+// ---------------------------------------------------------------- prompts
+function transcript(rec, beforeRound) {
+  let out = '';
+  for (const r of rec.feed) {
+    if (r.n >= beforeRound) break;
+    out += `### Round ${r.n}: ${r.title}\n\n`;
+    for (const t of r.turns) {
+      if (t.status === 'done' && t.text) out += `**${t.label} — ${t.modelName}:**\n${t.text}\n\n`;
+      for (const n of t.notes) out += `_(${t.label}: ${n})_\n\n`;
+    }
+  }
+  return out.trim();
+}
+function participants(rec) {
+  return rec.seats.filter(s => s.status === 'active').map(s => `${s.label} (${s.name}, made by ${s.maker})`).join('; ');
+}
+function seatMessages(rec, seat, n, prior) {
+  const sys = [
+    `You are ${seat.label} (${seat.name}), one of several AI models from different companies taking part in a structured debate.`,
+    `Current participants: ${participants(rec)}.`,
+    'Rules:',
+    '- Think independently. Do not agree just to be agreeable; concede a point only when an argument actually convinces you.',
+    '- Be concrete: give reasons, evidence, examples and numbers where you can. Be honest about uncertainty.',
+    `- Keep every reply under ${rec.words} words. Use short paragraphs or bullet points. No preamble, no sign-off.`,
+    '- Refer to other participants by seat (e.g. "Seat 2").',
+  ];
+  const devil = rec.devil && seat.idx === rec.devilIdx && (n >= 2 || rec.rounds === 1);
+  if (devil) sys.push(`- SPECIAL ROLE: you are the devil's advocate. Identify the position most participants lean towards and argue against it as strongly and honestly as you can. Say openly that you are playing this role.`);
+  let user;
+  if (n === 1) {
+    user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk.`;
+  } else {
+    const last = n === rec.rounds;
+    user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${prior}\n\n` +
+      `This is rebuttal round ${n - 1} of ${rec.rounds - 1}${last ? ' (the final round)' : ''}. Respond to the others:\n` +
+      '1. Where you agree, and why.\n2. Where you disagree: challenge the weakest arguments directly.\n' +
+      '3. Start a line with "Position change:" and say whether your position changed and what changed it (or "none").\n' +
+      `4. Your ${last ? 'final' : 'current'} position in one or two sentences.`;
+    if (seat.joinedRound === n && seat.replacing) {
+      user += `\n\nNote: you are joining the debate now, replacing ${seat.replacing}, who had to leave. Their earlier arguments appear under ${seat.label} in the transcript. You are not bound by them: speak for yourself.`;
+    }
+  }
+  return [{ role: 'system', content: sys.join('\n') }, { role: 'user', content: user }];
+}
+function moderatorMessages(rec) {
+  const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
+  const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
+  const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
+  const user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}\n\n` +
+    'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
+    '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
+    '## Where they agree\n(bullets)\n' +
+    '## Where they disagree\n(bullets, naming which seats hold which view)\n' +
+    '## Strongest arguments\n(the strongest argument on each side and which seat made it)\n' +
+    '## Who changed their mind\n(which seat changed position, from what to what, and why; or "No one changed position.")\n' +
+    '## Confidence\n(High / Medium / Low, with one sentence explaining why)' +
+    (rec.rosterLog.length ? '\n## Roster notes\n(one or two lines on which models were replaced or left, and whether that affects the result)' : '');
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+
+// ---------------------------------------------------------------- debate engine
+const seatFromModel = (m, i) => ({
+  idx: i, label: `Seat ${i + 1}`, color: SEAT_COLORS[i],
+  ref: ref(m), provider: m.provider, id: m.id, name: m.name, maker: m.maker,
+  status: 'active', joinedRound: 1, replacing: null,
+});
+function applyModel(target, m) {
+  Object.assign(target, { ref: ref(m), provider: m.provider, id: m.id, name: m.name, maker: m.maker });
+}
+function candidatesFor(rec, target) {
+  const exclude = new Set(rec.failedRefs);
+  const makers = new Set(), providers = {};
+  for (const s of rec.seats) {
+    if (s.status !== 'active' || s === target) continue;
+    exclude.add(s.ref); makers.add(s.maker); providers[s.provider] = (providers[s.provider] || 0) + 1;
+  }
+  if (target.idx !== 'M' && rec.moderator) exclude.add(rec.moderator.ref);
+  exclude.add(target.ref);
+  return rankModels({ exclude, makers, providers });
+}
+
+async function startDebate() {
+  if (S.run) return toast('A debate is already running');
+  const q = S.draft.trim();
+  if (!q) return toast('Type a question or scenario first');
+  if (!Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key first'); return switchTab('settings'); }
+  const btn = $('#startBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
+  if (catalogStale()) await refreshCatalog();
+  const plan = planTable();
+  const picked = plan.seats.map((m, i) => m && seatFromModel(m, i)).filter(Boolean);
+  if (picked.length < 2) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Start debate'; }
+    toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
+    return;
+  }
+  const rec = {
+    id: uid(), createdAt: Date.now(), question: q,
+    rounds: S.settings.rounds, words: LENGTHS[S.settings.length] || 250,
+    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace,
+    seats: picked, devilIdx: picked[picked.length - 1].idx,
+    moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
+    notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
+  };
+  S.draft = '';
+  S.current = rec;
+  await DB.put(rec);
+  runDebate(rec);
+}
+
+async function runDebate(rec) {
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running';
+  wakeLock(true); render();
+  try {
+    const start = rec.feed.length + 1;
+    for (let n = start; n <= rec.rounds; n++) {
+      if (S.run.stopped) break;
+      const active = rec.seats.filter(s => s.status === 'active');
+      if (active.length < 2) {
+        rec.notices.push(active.length === 1
+          ? `Only ${active[0].label} is left, so there is no one to debate. Going straight to the summary.`
+          : 'No models are left in the debate. Going straight to the summary.');
+        break;
+      }
+      const round = { n, title: n === 1 ? 'Opening statements (blind)' : `Rebuttal ${n - 1}`, turns: [] };
+      rec.feed.push(round);
+      const prior = transcript(rec, n); // snapshot: everyone in this round sees the same history
+      const jobs = active.map(seat => {
+        const turn = { id: uid(), seatIdx: seat.idx, label: seat.label, color: seat.color, text: '', status: 'streaming', notes: [] };
+        round.turns.push(turn);
+        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, prior), n);
+      });
+      render();
+      await Promise.all(jobs);
+      await DB.put(rec);
+    }
+    if (!S.run.stopped) await runSummary(rec);
+  } catch (e) {
+    console.error(e);
+    rec.notices.push('Unexpected error: ' + (e.message || e));
+  } finally {
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null;
+    wakeLock(false);
+    document.title = 'MAGI';
+    await DB.put(rec);
+    render();
+  }
+}
+
+async function runSummary(rec) {
+  const hasArgs = rec.feed.some(r => r.turns.some(t => t.status === 'done'));
+  if (!hasArgs) { rec.notices.push('There were no arguments to summarize.'); return; }
+  if (!rec.moderator) { rec.notices.push('No model was available to write the summary.'); return; }
+  rec.moderator.status = 'active';
+  rec.summary = { id: 'summary', label: 'Moderator', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
+  render();
+  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec), 0);
+}
+
+/** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
+async function runTurn(rec, target, turn, buildMsgs, n) {
+  let autoTries = 0, quietRetries = 0;
+  const where = n ? `Round ${n}` : 'the summary';
+  for (;;) {
+    if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
+    Object.assign(turn, { modelName: target.name, provider: target.provider, ref: target.ref, text: '', status: 'streaming' });
+    refresh(rec);
+    const started = Date.now();
+    try {
+      const full = await chat(target, buildMsgs(), d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal);
+      const clean = stripThink(full);
+      if (!clean) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
+      turn.text = clean; turn.status = 'done';
+      refresh(rec); DB.put(rec).catch(() => {});
+      return true;
+    } catch (err) {
+      if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
+      const f = classify(err);
+      // iPhone pauses web apps in the background, which kills open requests. Quietly retry those.
+      if ((f.type === 'network' || f.type === 'timeout') && S.lastHidden >= started && quietRetries < 2) {
+        quietRetries++; await waitVisible(); continue;
+      }
+      turn.status = 'waiting'; refresh(rec);
+      let d;
+      if (rec.autoReplace) {
+        const cand = autoTries++ < 4 ? candidatesFor(rec, target)[0] : null;
+        d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
+      } else {
+        d = await askUser(rec, target, where, f);
+      }
+      if (d.action === 'stop' || !S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
+      if (d.action === 'retry') { turn.notes.push(`${target.name} ${f.label}. Trying again.`); continue; }
+      rec.failedRefs.push(target.ref);
+      if (d.action === 'replace') {
+        const old = target.name;
+        applyModel(target, d.model);
+        if (n) { target.joinedRound = n; target.replacing = old; }
+        const msg = `${old} ${f.label}. ${d.auto ? 'Automatically replaced' : 'Replaced'} by ${d.model.name} (${PROVIDERS[d.model.provider].short}).`;
+        turn.notes.push(msg);
+        rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
+        continue;
+      }
+      const msg = target.idx === 'M'
+        ? `${target.name} ${f.label}. Summary skipped${d.auto ? ' (no free replacement available)' : ''}.`
+        : `${target.name} ${f.label}. Left the debate${d.auto ? ' (no free replacement available)' : ''}; the remaining models continue.`;
+      turn.notes.push(msg);
+      rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
+      target.status = 'dropped'; turn.status = 'dropped';
+      refresh(rec); DB.put(rec).catch(() => {});
+      return false;
+    }
+  }
+}
+
+function waitVisible() {
+  if (!document.hidden) return new Promise(r => setTimeout(r, 800));
+  return new Promise(r => {
+    const h = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', h); setTimeout(r, 800); } };
+    document.addEventListener('visibilitychange', h);
+  });
+}
+
+function stopDebate() {
+  if (!S.run) return;
+  S.run.stopped = true;
+  S.run.ctrl.abort();
+  if (S.modalResolve) { S.modalResolve({ action: 'stop' }); }
+}
+
+async function summarizeNow(rec) {
+  if (S.run) return toast('A debate is already running');
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true); render();
+  try {
+    if (catalogStale()) await refreshCatalog();
+    if (!rec.moderator || rec.moderator.status === 'dropped') {
+      const m = rankModels({ exclude: new Set(rec.failedRefs) })[0];
+      if (m) rec.moderator = { ...seatFromModel(m, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR };
+    }
+    await runSummary(rec);
+  } finally {
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null; wakeLock(false); document.title = 'MAGI';
+    await DB.put(rec); render();
+  }
+}
+
+// ---------------------------------------------------------------- failure prompt (modal)
+let modalChain = Promise.resolve();
+function askUser(rec, target, where, f) {
+  const p = modalChain.then(() => (S.run && !S.run.stopped) ? showFailureModal(rec, target, where, f) : { action: 'stop' });
+  modalChain = p.catch(() => {});
+  return p;
+}
+function showFailureModal(rec, target, where, f) {
+  return new Promise(resolve => {
+    const isMod = target.idx === 'M';
+    const cands = candidatesFor(rec, target);
+    const left = rec.seats.filter(s => s.status === 'active' && s !== target).length;
+    document.title = '⚠ MAGI needs you';
+    try { navigator.vibrate?.(200); } catch {}
+    const opts = cands.map((m, i) => `<option value="${i}">${esc(m.name)} · ${esc(m.maker)} (${esc(PROVIDERS[m.provider].short)})${i === 0 ? ' (suggested)' : ''}</option>`).join('');
+    const el = $('#modal');
+    el.innerHTML = `<div class="sheet">
+      <h3>⚠️ ${esc(target.label)} needs a decision</h3>
+      <p><b style="color:${target.color}">${esc(target.name)}</b> (${esc(PROVIDERS[target.provider].short)}) ${esc(f.label)} during ${esc(where)}.</p>
+      <div class="detail">${esc(f.detail)}</div>
+      ${cands.length ? `
+        <label class="small muted">Bring in a replacement. It reads the debate so far before it speaks.</label>
+        <select id="mRepl" style="margin:6px 0 10px">${opts}</select>
+        <button class="btn primary block" data-m="replace">Bring in replacement</button>`
+      : `<p class="muted small">No other free models are available right now.</p>`}
+      <div class="stack" style="margin-top:10px">
+        <button class="btn block" data-m="drop">${isMod ? 'Skip the summary' : left >= 2 ? `Continue without it (${left} models left)` : 'Continue without it (goes straight to the summary)'}</button>
+        <button class="btn block" data-m="retry">Try the same model again</button>
+      </div>
+      <p class="small muted" style="margin-top:12px">Tip: switch on <b>Auto-replace models</b> and MAGI will swap models in without stopping to ask.</p>
+    </div>`;
+    el.classList.remove('hidden');
+    const done = d => { S.modalResolve = null; el.classList.add('hidden'); el.innerHTML = ''; document.title = 'MAGI'; resolve(d); };
+    S.modalResolve = done;
+    el.onclick = e => {
+      const b = e.target.closest('[data-m]'); if (!b) return;
+      const a = b.dataset.m;
+      if (a === 'replace') done({ action: 'replace', model: cands[Number($('#mRepl').value)] });
+      else done({ action: a });
+    };
+  });
+}
+
+// ---------------------------------------------------------------- wake lock
+let lock = null;
+async function wakeLock(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !lock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener?.('release', () => { lock = null; }); }
+    if (!on && lock) { await lock.release(); lock = null; }
+  } catch { lock = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) S.lastHidden = Date.now();
+  else if (S.run) wakeLock(true);
+});
+
+// ---------------------------------------------------------------- rendering
+let renderQueued = false;
+function refresh(rec) {
+  if (S.tab !== 'debate' || S.current !== rec || renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; render(); });
+}
+const pendingPatches = new Map();
+function patch(rec, turn) {
+  if (S.tab !== 'debate' || S.current !== rec) return;
+  if (!pendingPatches.size) requestAnimationFrame(() => {
+    for (const t of pendingPatches.values()) {
+      const el = document.querySelector(`[data-turn="${t.id}"] .body`);
+      if (el) el.innerHTML = bodyHTML(t);
+    }
+    pendingPatches.clear();
+  });
+  pendingPatches.set(turn.id, turn);
+}
+
+function render() {
+  document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
+  $('#topstatus').innerHTML = S.run ? '<span class="live">● debating</span>' : '';
+  const main = $('#main');
+  if (S.tab === 'settings') main.innerHTML = settingsHTML();
+  else if (S.tab === 'history') main.innerHTML = historyHTML();
+  else main.innerHTML = S.current ? debateHTML(S.current) : setupHTML();
+  const ta = $('#question');
+  if (ta) ta.value = S.draft;
+}
+
+function modelOptions(selected, autoLabel) {
+  let h = `<option value="auto"${selected === 'auto' ? ' selected' : ''}>${esc(autoLabel)}</option>`;
+  for (const p of Object.keys(PROVIDERS)) {
+    const ms = S.settings.keys[p] ? (S.catalog.providers[p]?.models || []) : [];
+    if (!ms.length) continue;
+    h += `<optgroup label="${esc(PROVIDERS[p].short)}">`;
+    for (const m of [...ms].sort((a, b) => b.score - a.score)) {
+      h += `<option value="${esc(ref(m))}"${ref(m) === selected ? ' selected' : ''}>${esc(m.name)} · ${esc(m.maker)}</option>`;
+    }
+    h += '</optgroup>';
+  }
+  if (selected !== 'auto' && !findModel(selected)) h += `<option value="${esc(selected)}" selected>⚠ ${esc(refName(selected))} (no longer available)</option>`;
+  return h;
+}
+const toggleHTML = (key, title, desc) => `
+  <label class="toggle"><div><div class="t">${title}</div><div class="d">${desc}</div></div>
+  <span class="switch"><input type="checkbox" data-set="${key}"${S.settings[key] ? ' checked' : ''}><span></span></span></label>`;
+const autoReplaceHTML = () => toggleHTML('autoReplace', 'Auto-replace models',
+  'If a model hits its limit mid-debate, swap in another free model without asking. Off = MAGI pauses and asks you.');
+
+function setupHTML() {
+  const st = S.settings;
+  const keyCount = Object.values(st.keys).filter(Boolean).length;
+  const plan = planTable();
+  const nModels = availableModels().length;
+  let h = '';
+  if (S.run && S.run.rec !== S.current) h += `<div class="card warn"><b>A debate is running.</b> <button class="btn sm" data-act="viewRun">View it</button></div>`;
+  if (!keyCount) {
+    h += `<div class="card hero"><h1 style="margin-top:0">Welcome to MAGI</h1>
+      <p>Ask a question. Four free AI models from different companies argue it out over several rounds, then a moderator writes a verdict.</p>
+      <p class="muted small">To start, add at least one free API key (two or more works best). It takes about 2 minutes per provider, and keys stay on this iPhone.</p>
+      <button class="btn primary block" data-act="goSettings">Add free API keys</button></div>`;
+  }
+  h += `<h1>New debate</h1>
+    <div class="card"><textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea></div>
+    <h2>At the table</h2><div class="card">`;
+  if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
+  for (let i = 0; i < 4; i++) {
+    const m = plan.seats[i];
+    h += `<div class="seat" style="--c:${SEAT_COLORS[i]}"><span class="dot"></span><span class="lbl">Seat ${i + 1}</span>
+      <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${PROVIDERS[m.provider].short})` : 'Auto: (empty seat)')}</select></div>`;
+  }
+  h += `<div class="seat" style="--c:${MOD_COLOR}"><span class="dot"></span><span class="lbl">Moderator</span>
+      <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${PROVIDERS[plan.moderator.provider].short})` : 'Auto')}</select></div>`;
+  for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
+    <h2>Options</h2><div class="card">
+      <div class="small muted" style="margin-bottom:6px">Rounds (1 = opening statements only)</div>
+      <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>
+      <div class="small muted" style="margin-bottom:6px">Reply length</div>
+      <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
+      ${autoReplaceHTML()}
+      ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
+    </div>
+    <button id="startBtn" class="btn primary block" data-act="start"${S.run ? ' disabled' : ''}>Start debate</button>
+    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * st.rounds + 1} free requests · keep MAGI open while it runs</p>`;
+  return h;
+}
+
+function bodyHTML(t) {
+  const raw = t.text || '';
+  const clean = stripThink(raw);
+  if (!clean && t.status === 'streaming') return `<p class="muted">${/<think>/i.test(raw) ? 'thinking…' : '…'}</p>`;
+  if (!clean && t.status === 'waiting') return '<p class="muted">Paused: waiting for your decision…</p>';
+  return md(clean);
+}
+function statusHTML(t) {
+  return { streaming: '<span class="pulse"></span>', waiting: '⏸ needs you', dropped: 'left', stopped: 'stopped', done: '' }[t.status] || '';
+}
+function turnHTML(t) {
+  return `<article class="turn ${t.status}" data-turn="${t.id}" style="--c:${t.color}">
+    <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(PROVIDERS[t.provider]?.short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
+    ${t.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+    <div class="body">${bodyHTML(t)}</div></article>`;
+}
+function debateHTML(rec) {
+  const running = S.run && S.run.rec === rec;
+  let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · ${rec.rounds} round${rec.rounds > 1 ? 's' : ''}${rec.autoReplace ? ' · auto-replace on' : ''}${rec.devil ? " · devil's advocate" : ''}</div>
+    <div class="q">${esc(rec.question)}</div>
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
+    ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  const s = rec.summary;
+  if (s) {
+    h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
+      ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      <div class="body">${bodyHTML(s)}</div></section>`;
+  }
+  const actions = [];
+  if (!running) {
+    if (!s || s.status !== 'done') {
+      if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write summary now</button>`);
+    }
+    actions.push(`<button class="btn primary" data-act="newDebate">New debate</button>`);
+    actions.push(`<button class="btn" data-act="share">Share</button>`);
+    actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
+  }
+  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  for (const r of rec.feed) {
+    h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
+    h += r.turns.map(turnHTML).join('');
+  }
+  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop debate</button></div>`;
+  return h;
+}
+
+function historyHTML() {
+  let h = `<h1>History</h1>`;
+  if (!S.history.length) return h + `<p class="muted">No debates yet. Your debates are saved on this iPhone only.</p>`;
+  for (const d of S.history) {
+    const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
+    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${esc(d.question)}${st}</div>
+      <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
+  }
+  h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
+  return h;
+}
+
+function settingsHTML() {
+  const st = S.settings;
+  let h = `<h1>Settings</h1><h2>Free API keys</h2>
+    <p class="small muted">Keys are saved only on this iPhone and sent only to their own provider. Add 2 or more for the best mix of models and more debates per day.</p>`;
+  for (const [p, P] of Object.entries(PROVIDERS)) {
+    const c = S.catalog.providers[p];
+    let status = '<span class="muted">Not set up</span>';
+    if (st.keys[p] && c) status = c.ok ? `<span class="ok">✓ ${c.models.length} free models</span>` : `<span class="err">✗ ${esc(c.error)}</span>`;
+    else if (st.keys[p]) status = '<span class="muted">Key saved; not checked yet</span>';
+    h += `<div class="card prov"><div class="row"><h3 class="grow">${esc(P.name)}</h3><span class="status">${status}</span></div>
+      <p class="small muted" style="margin:4px 0 8px">${esc(P.gives)}<br>${esc(P.how)}</p>
+      <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste ${esc(P.short)} API key" data-key="${p}" value="${esc(st.keys[p])}" style="flex:1;min-width:0"></div>
+      <div class="row" style="margin-top:8px"><a class="btn sm" href="${P.keyUrl}" target="_blank" rel="noopener">Get free key ↗</a>
+      ${st.keys[p] ? `<button class="btn sm" data-test="${p}">Test</button><button class="btn sm danger" data-clearkey="${p}">Remove</button>` : ''}</div>
+      ${c?.models?.length ? `<details style="margin-top:8px"><summary>Show free models</summary><ul class="mlist">${[...c.models].sort((a, b) => b.score - a.score).map(m => `<li>${esc(m.name)} · ${esc(m.maker)}</li>`).join('')}</ul></details>` : ''}
+    </div>`;
+  }
+  const at = S.catalog.fetchedAt ? fmtDate(S.catalog.fetchedAt) : 'never';
+  h += `<div class="row"><button class="btn" data-act="refreshModels">↻ Re-check free models</button><span class="small muted">Last checked: ${at}</span></div>
+    <p class="small muted">MAGI also re-checks automatically before a debate if the list is over an hour old, and swaps out models that are no longer free.</p>
+    <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
+      ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}</div>
+    <h2>Your data</h2><div class="card stack">
+      <p class="small muted" style="margin:0">Debates are stored in this app on this iPhone. Back them up to the Files app now and then.</p>
+      ${toggleHTML('exportKeys', 'Include API keys in backups', 'Off is safer if you share the backup file.')}
+      <div class="row"><button class="btn" data-act="export">Export backup</button><button class="btn" data-act="import">Import backup</button></div>
+      <button class="btn danger" data-act="wipe">Delete all debates</button>
+    </div>
+    <p class="small muted" style="text-align:center">MAGI v1 · free models only · nothing leaves this device except your prompts to the AI providers.</p>`;
+  return h;
+}
+
+// ---------------------------------------------------------------- actions
+async function loadHistory() {
+  try { S.history = (await DB.all()).sort((a, b) => b.createdAt - a.createdAt); } catch { S.history = []; }
+  for (const d of S.history) if (d.status === 'running' && S.run?.rec.id !== d.id) d.status = 'interrupted';
+}
+async function switchTab(tab) {
+  S.tab = tab;
+  if (tab === 'history') await loadHistory();
+  render();
+  window.scrollTo(0, 0);
+}
+function debateMarkdown(rec) {
+  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI debate_\n\n`;
+  if (rec.summary?.text) out += `## MAGI verdict (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
+  for (const r of rec.feed) {
+    out += `---\n\n## Round ${r.n}: ${r.title}\n\n`;
+    for (const t of r.turns) {
+      out += `### ${t.label}: ${t.modelName}\n\n`;
+      for (const n of t.notes) out += `> ${n}\n\n`;
+      if (t.text) out += stripThink(t.text) + '\n\n';
+    }
+  }
+  return out;
+}
+async function shareDebate(rec) {
+  const text = debateMarkdown(rec);
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>Share or manage</h3><div class="stack">
+    <button class="btn block" data-s="share">Share as text…</button>
+    <button class="btn block" data-s="copy">Copy to clipboard</button>
+    <button class="btn block danger" data-s="delete">Delete this debate</button>
+    <button class="btn block" data-s="close">Cancel</button></div></div>`;
+  el.classList.remove('hidden');
+  el.onclick = async e => {
+    const b = e.target.closest('[data-s]'); if (!b && e.target !== el) return;
+    const a = b ? b.dataset.s : 'close';
+    el.classList.add('hidden');
+    if (a === 'share') {
+      try { await navigator.share({ title: 'MAGI debate', text }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(text); toast('Copied to clipboard'); } }
+    } else if (a === 'copy') {
+      try { await navigator.clipboard.writeText(text); toast('Copied to clipboard'); } catch { toast('Copy failed'); }
+    } else if (a === 'delete') {
+      if (confirm('Delete this debate?')) { await DB.del(rec.id); S.current = null; toast('Deleted'); render(); }
+    }
+  };
+}
+async function exportData() {
+  const debates = await DB.all();
+  const settings = { ...S.settings };
+  if (!S.settings.exportKeys) settings.keys = {};
+  const json = JSON.stringify({ app: 'magi', version: 1, exportedAt: new Date().toISOString(), settings, debates }, null, 2);
+  const name = `magi-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([json], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'MAGI backup' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+async function importData(file) {
+  try {
+    const j = JSON.parse(await file.text());
+    if (j.app !== 'magi') throw new Error('Not a MAGI backup file');
+    let n = 0;
+    for (const d of j.debates || []) { if (d && d.id && d.question) { await DB.put(d); n++; } }
+    if (j.settings) {
+      const keys = { ...S.settings.keys };
+      for (const [p, k] of Object.entries(j.settings.keys || {})) if (k) keys[p] = k;
+      S.settings = { ...S.settings, ...j.settings, keys };
+      saveSettings();
+    }
+    toast(`Imported ${n} debate${n === 1 ? '' : 's'}`);
+    await loadHistory(); render();
+  } catch (e) { toast('Import failed: ' + e.message, 4000); }
+}
+
+document.addEventListener('click', async e => {
+  const t = e.target;
+  const tab = t.closest('[data-tab]');
+  if (tab) return switchTab(tab.dataset.tab);
+  const rounds = t.closest('[data-rounds]');
+  if (rounds) { S.settings.rounds = Number(rounds.dataset.rounds); saveSettings(); return render(); }
+  const len = t.closest('[data-length]');
+  if (len) { S.settings.length = len.dataset.length; saveSettings(); return render(); }
+  const open = t.closest('[data-open]');
+  if (open) {
+    const d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
+    if (d) { S.current = d; S.tab = 'debate'; render(); window.scrollTo(0, 0); }
+    return;
+  }
+  const test = t.closest('[data-test]');
+  if (test) {
+    const p = test.dataset.test; test.disabled = true; test.textContent = 'Testing…';
+    try {
+      const models = await fetchProviderModels(p);
+      S.catalog.providers[p] = { ok: true, at: Date.now(), models }; saveCatalog();
+      toast(`${PROVIDERS[p].short} works: ${models.length} free models`);
+    } catch (er) {
+      S.catalog.providers[p] = { ok: false, at: Date.now(), error: er.message, models: [] }; saveCatalog();
+      toast(`${PROVIDERS[p].short}: ${er.message}`, 5000);
+    }
+    return render();
+  }
+  const ck = t.closest('[data-clearkey]');
+  if (ck) { S.settings.keys[ck.dataset.clearkey] = ''; delete S.catalog.providers[ck.dataset.clearkey]; saveSettings(); saveCatalog(); return render(); }
+  const act = t.closest('[data-act]')?.dataset.act;
+  if (!act) return;
+  if (act === 'start') return startDebate();
+  if (act === 'stop') return stopDebate();
+  if (act === 'goSettings') return switchTab('settings');
+  if (act === 'viewRun') { S.current = S.run.rec; return render(); }
+  if (act === 'newDebate') { S.current = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'reask') { S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'summarize') return summarizeNow(S.current);
+  if (act === 'share') return shareDebate(S.current);
+  if (act === 'refreshModels') {
+    toast('Checking which models are free…');
+    await refreshCatalog(); render();
+    const n = availableModels().length;
+    return toast(n ? `${n} free models available` : 'No free models found. Check your keys.');
+  }
+  if (act === 'export') return exportData();
+  if (act === 'import') return $('#importFile').click();
+  if (act === 'wipe') {
+    if (confirm('Delete ALL saved debates from this iPhone? This cannot be undone.')) { await DB.clear(); S.history = []; if (!S.run) S.current = null; toast('All debates deleted'); render(); }
+  }
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'question') S.draft = e.target.value;
+});
+document.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.dataset.set) { S.settings[t.dataset.set] = t.checked; saveSettings(); return render(); }
+  if (t.dataset.seat !== undefined) {
+    if (t.dataset.seat === 'M') S.settings.moderator = t.value; else S.settings.seats[Number(t.dataset.seat)] = t.value;
+    saveSettings(); return render();
+  }
+  if (t.dataset.key) {
+    const p = t.dataset.key;
+    S.settings.keys[p] = t.value.trim(); saveSettings();
+    delete S.catalog.providers[p];
+    if (S.settings.keys[p]) {
+      toast(`Checking ${PROVIDERS[p].short} key…`);
+      try {
+        const models = await fetchProviderModels(p);
+        S.catalog.providers[p] = { ok: true, at: Date.now(), models };
+        toast(`${PROVIDERS[p].short} works: ${models.length} free models`);
+      } catch (er) {
+        S.catalog.providers[p] = { ok: false, at: Date.now(), error: er.message, models: [] };
+        toast(`${PROVIDERS[p].short}: ${er.message}`, 5000);
+      }
+      saveCatalog();
+    }
+    return render();
+  }
+  if (t.id === 'importFile' && t.files[0]) { await importData(t.files[0]); t.value = ''; }
+});
+
+// ---------------------------------------------------------------- boot
+(async function boot() {
+  render();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  try { navigator.storage?.persist?.(); } catch {}
+  if (Object.values(S.settings.keys).some(Boolean) && catalogStale()) {
+    await refreshCatalog();
+    if (S.tab === 'debate' && !S.current) {
+      const draft = $('#question')?.value; if (draft !== undefined) S.draft = draft;
+      render();
+    } else if (S.tab === 'settings') render();
+  }
+})();

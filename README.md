@@ -1,1 +1,42 @@
-# magi
+# MAGI
+
+**Free AI models debate your question, then deliver a verdict.**
+
+Type a question or scenario. Four free AI models from different companies argue over several rounds, then a moderator model writes a summary: where they agree, where they disagree, the strongest arguments, who changed their mind, and how confident the result is.
+
+**Open the app:** https://legendary-l3.github.io/magi/
+
+## How a debate works
+1. **Opening round (blind):** each model answers on its own, without seeing the others.
+2. **Rebuttal rounds:** each model reads the debate so far, then challenges, concedes, or changes position.
+3. **Verdict:** a moderator model summarizes the result.
+
+Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
+
+## Free models only
+MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
+
+| Provider | Free models | Get a key |
+|---|---|---|
+| Google AI Studio | Gemini, Gemma | https://aistudio.google.com/apikey |
+| Groq | Llama, OpenAI GPT-OSS, Qwen | https://console.groq.com/keys |
+| OpenRouter | DeepSeek, Qwen, GLM, Llama… ($0 models only) | https://openrouter.ai/keys |
+| Mistral (optional) | Mistral (free "Experiment" plan) | https://console.mistral.ai/api-keys |
+
+Before each debate, MAGI re-checks which models are still free (if the list is over an hour old). A model that is no longer free is swapped for another, preferring a different company.
+
+## When a model hits its limit mid-debate
+- **Auto-replace off (default):** the debate pauses and asks you whether to bring in a replacement (it reads the debate so far), continue without that model, or try again.
+- **Auto-replace on:** MAGI swaps in a replacement without asking and notes it in the transcript.
+- If only one model is left, MAGI skips to the summary. The summary mentions any roster changes.
+
+## Privacy
+Everything (keys, settings, debates) is stored **only on your device**, in the browser storage of the installed app. There is no server. Your questions are sent directly to the AI providers you add keys for. Free tiers may use prompts to improve their models, so avoid putting sensitive information in your questions.
+
+Use **Settings → Export backup** to save your debates to the Files app.
+
+## Install on iPhone
+Open the link in **Safari** → Share button → **Add to Home Screen**. Keep MAGI open while a debate runs, because iOS pauses apps in the background.
+
+## Tech
+Plain HTML/CSS/JS, with no build step and no dependencies. It runs as an installable web app (PWA) with offline support via a service worker. Hosted on GitHub Pages.
