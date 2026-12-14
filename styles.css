@@ -175,3 +175,15 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .verdict .vh { flex-wrap: wrap; }
 .verdict .vh .model { white-space: normal; text-align: right; }
 .verdict.factcheck .vh { white-space: nowrap; }
+/* collapsed cards: a few lines, tap to expand */
+.turn, .verdict { cursor: pointer; }
+.body.clamp { max-height: 4.6em; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 45%, transparent); mask-image: linear-gradient(to bottom, #000 45%, transparent); }
+.body.clamp.tall { max-height: 9.5em; }
+.body.clamp > :first-child { margin-top: 0; }
+.more { font-size: 13px; color: var(--accent); margin-top: 4px; font-weight: 600; }
+.turn .note { font-size: 12px; padding: 4px 8px; }
+.turn { padding: 9px 12px; margin-bottom: 8px; }
+.turn header { margin-bottom: 2px; }
+.body.clamp { max-height: 3.2em; }
+.body.clamp.tall { max-height: 7.5em; }
+.more { margin-top: 2px; }

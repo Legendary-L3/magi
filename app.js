@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.16';
+const APP_VERSION = '1.17';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -157,6 +157,7 @@ const S = {
   run: null,         // { rec, ctrl, stopped } while a debate is running
   draft: '',
   followDraft: null, // text of a follow-up being typed (null = box closed)
+  open: new Set(),   // ids of cards the user expanded
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -1103,12 +1104,15 @@ function errorsHTML(t) {
   if (!t.errors?.length) return '';
   return `<details class="errs"><summary>Error details (${t.errors.length})</summary>${t.errors.map(e => `<div>${esc(e)}</div>`).join('')}</details>`;
 }
+// Cards show a few lines until tapped.
+const clampCls = (id, size = '') => S.open.has(id) ? ' open' : ` clamp ${size}`;
+const moreHTML = id => `<div class="more" data-toggle="${id}">${S.open.has(id) ? 'Show less ▴' : 'Show more ▾'}</div>`;
 function turnHTML(t) {
   return `<article class="turn ${t.status}" data-turn="${t.id}" style="--c:${t.color}">
     <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(prov(t.provider).short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
     ${t.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
     ${errorsHTML(t)}
-    <div class="body">${bodyHTML(t)}</div></article>`;
+    <div class="body${clampCls(t.id)}">${bodyHTML(t)}</div>${moreHTML(t.id)}</article>`;
 }
 function debateHTML(rec) {
   const running = S.run && S.run.rec === rec;
@@ -1125,7 +1129,7 @@ function debateHTML(rec) {
     h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
       ${errorsHTML(s)}
-      <div class="body">${bodyHTML(s)}</div></section>`;
+      <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
   }
   const fc = rec.factcheck;
   if (fc) {
@@ -1133,7 +1137,7 @@ function debateHTML(rec) {
     h += `<section class="verdict factcheck" data-turn="factcheck"><div class="vh">🔎 LIVE FACT-CHECK <span class="model">${esc(fc.modelName || '')} ${st}</span></div>
       ${fc.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
       ${errorsHTML(fc)}
-      <div class="body">${fc.text || fc.status === 'streaming' ? bodyHTML(fc) : ''}</div>
+      <div class="body${clampCls('factcheck', 'tall')}">${fc.text || fc.status === 'streaming' ? bodyHTML(fc) : ''}</div>${fc.text ? moreHTML('factcheck') : ''}
       ${fc.sources?.length ? `<details class="sources"><summary>Sources (${fc.sources.length})</summary><ol>${fc.sources.slice(0, 15).map(x => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></li>`).join('')}</ol></details>` : ''}
     </section>`;
   }
@@ -1145,6 +1149,7 @@ function debateHTML(rec) {
     if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn primary" data-act="followUp">↪ Follow-up</button>`);
     actions.push(`<button class="btn" data-act="newDebate">New debate</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
+    actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
   }
   if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
@@ -1399,6 +1404,15 @@ async function importData(file) {
 
 document.addEventListener('click', async e => {
   const t = e.target;
+  if (!t.closest('a, button, summary, details, select, input, textarea')) {
+    const card = t.closest('[data-toggle], .turn, .verdict');
+    const id = card && (card.dataset.toggle || card.dataset.turn);
+    if (id) {
+      if (window.getSelection && String(window.getSelection()).length) return; // selecting text, not tapping
+      S.open.has(id) ? S.open.delete(id) : S.open.add(id);
+      return render();
+    }
+  }
   const tab = t.closest('[data-tab]');
   if (tab) return switchTab(tab.dataset.tab);
   const rounds = t.closest('[data-rounds]');
@@ -1410,7 +1424,7 @@ document.addEventListener('click', async e => {
     let d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
     if (!d) { await loadHistory(); d = S.history.find(x => x.id === open.dataset.open); }
     if (!d) return toast('That debate was deleted');
-    if (d) { S.current = d; S.followDraft = null; S.tab = 'debate'; render(); window.scrollTo(0, 0); }
+    if (d) { S.current = d; S.followDraft = null; S.open.clear(); S.tab = 'debate'; render(); window.scrollTo(0, 0); }
     return;
   }
   const test = t.closest('[data-test]');
@@ -1455,8 +1469,13 @@ document.addEventListener('click', async e => {
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
   if (act === 'viewRun') { S.current = S.run.rec; return render(); }
-  if (act === 'newDebate') { S.current = null; S.followDraft = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'newDebate') { S.current = null; S.followDraft = null; S.open.clear(); render(); return window.scrollTo(0, 0); }
   if (act === 'followUp') { S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
+  if (act === 'toggleAll') {
+    if (S.open.size) S.open.clear();
+    else { const r = S.current; ['summary', 'factcheck', ...r.feed.flatMap(x => x.turns.map(t => t.id))].forEach(id => S.open.add(id)); }
+    return render();
+  }
   if (act === 'followCancel') { S.followDraft = null; return render(); }
   if (act === 'followStart') return startFollowUp(S.current);
   if (act === 'reask') { S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
