@@ -19,6 +19,15 @@ const PROVIDERS = {
     how: 'Sign up → API Keys → "Create API Key". Free tier, no card.',
     gives: 'Llama, OpenAI GPT-OSS, Qwen and more — very fast',
   },
+  github: {
+    name: 'GitHub Models', short: 'GitHub',
+    // GitHub refuses requests straight from browser apps, so MAGI goes through your own free Cloudflare relay.
+    get base() { return relayURL() + '/inference'; },
+    get catalog() { return relayURL() + '/catalog/models'; },
+    keyUrl: 'https://github.com/settings/personal-access-tokens/new',
+    how: 'Needs 2 things. (1) A GitHub token: create a fine-grained token, any name, then Permissions → Account permissions → "Models" → "Read-only" → Generate. (2) Your relay address: a free Cloudflare Worker that passes MAGI\'s requests to GitHub (5-minute setup, see the guide). Free, with daily limits per model.',
+    gives: 'OpenAI GPT-4.1 / GPT-4o, Meta Llama, DeepSeek, Microsoft Phi, xAI Grok and more',
+  },
   cerebras: {
     name: 'Cerebras', short: 'Cerebras',
     base: 'https://api.cerebras.ai/v1',
@@ -41,17 +50,32 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.18';
+const APP_VERSION = '1.19';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
 const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
-  keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
+  keys: { google: '', groq: '', github: '', cerebras: '', openrouter: '', mistral: '' },
+  relay: '', // your Cloudflare relay address, for GitHub Models
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
+// Used if GitHub's model list can't be loaded.
+const GITHUB_FALLBACK = [
+  ['openai/gpt-4.1', 'OpenAI GPT-4.1'], ['openai/gpt-4.1-mini', 'OpenAI GPT-4.1 mini'], ['openai/gpt-4o', 'OpenAI GPT-4o'],
+  ['meta/Llama-4-Scout-17B-16E-Instruct', 'Llama 4 Scout'], ['deepseek/DeepSeek-V3-0324', 'DeepSeek V3'],
+  ['microsoft/Phi-4', 'Phi-4'], ['xai/grok-3-mini', 'Grok 3 mini'],
+];
+const RELAY_GUIDE = 'https://github.com/Legendary-L3/magi/blob/main/relay/README.md';
+function relayURL() {
+  let u = String(S.settings?.relay || '').trim().replace(/\/+$/, '');
+  if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u;
+  return u;
+}
+// A provider is usable when it has a key (GitHub also needs the relay address).
+const ready = p => !!S.settings.keys[p] && (p !== 'github' || !!relayURL());
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
 const CUSTOM_PRESETS = [
   { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
@@ -261,6 +285,29 @@ async function fetchProviderModels(p) {
       return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
     }).map(m => mkModel(p, m.id, m.name));
   }
+  if (p === 'github') {
+    if (!relayURL()) { const e = new Error('Add your relay address first (see the setup guide)'); e.status = 0; throw e; }
+    let j;
+    try { j = await getJSON(P.catalog, key); }
+    catch (e) {
+      if (e.status === 401 || e.status === 403) throw e; // bad token, or the relay doesn't allow this app
+      if (e.status === 404 || classify(e).type === 'network') {
+        // The relay is reachable for chat but the list failed: use GitHub's main chat models.
+        if (e.status === 404) return GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name));
+        throw new Error("Couldn't reach your relay. Check the relay address.");
+      }
+      throw e;
+    }
+    const list = (Array.isArray(j) ? j : j.data || j.models || []).filter(m => {
+      const out = m.supported_output_modalities || ['text'];
+      return out.includes('text') && !/embed/i.test(m.id) && !(m.tags || []).includes('embeddings');
+    }).map(m => {
+      const mm = mkModel(p, m.id, m.name);
+      if (m.rate_limit_tier === 'custom') mm.score -= 25; // very low daily limits
+      return mm;
+    });
+    return list.length ? list : GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name));
+  }
   if (p === 'google') {
     const j = await getJSON(P.base + '/models?pageSize=1000', key, true);
     return (j.models || [])
@@ -295,7 +342,7 @@ let refreshing = null;
 function refreshCatalog() {
   if (refreshing) return refreshing;
   refreshing = (async () => {
-    const ps = Object.keys(PROVIDERS).filter(p => S.settings.keys[p]);
+    const ps = Object.keys(PROVIDERS).filter(ready);
     await Promise.all(ps.map(async p => {
       try {
         const models = await fetchProviderModels(p);
@@ -311,11 +358,11 @@ function refreshCatalog() {
   return refreshing;
 }
 const catalogStale = () => Date.now() - (S.catalog.fetchedAt || 0) > CATALOG_MAX_AGE ||
-  Object.keys(PROVIDERS).some(p => S.settings.keys[p] && !S.catalog.providers[p]);
+  Object.keys(PROVIDERS).some(p => ready(p) && !S.catalog.providers[p]);
 
 function allModels() {
   const out = [];
-  for (const p of Object.keys(PROVIDERS)) if (S.settings.keys[p]) out.push(...(S.catalog.providers[p]?.models || []));
+  for (const p of Object.keys(PROVIDERS)) if (ready(p)) out.push(...(S.catalog.providers[p]?.models || []));
   out.push(...customModels());
   return out;
 }
@@ -1059,7 +1106,7 @@ function render() {
 function modelOptions(selected, autoLabel) {
   let h = `<option value="auto"${selected === 'auto' ? ' selected' : ''}>${esc(autoLabel)}</option>`;
   for (const p of Object.keys(PROVIDERS)) {
-    const ms = S.settings.keys[p] ? (S.catalog.providers[p]?.models || []) : [];
+    const ms = ready(p) ? (S.catalog.providers[p]?.models || []) : [];
     if (!ms.length) continue;
     h += `<optgroup label="${esc(PROVIDERS[p].short)}">`;
     for (const m of [...ms].sort((a, b) => b.score - a.score)) {
@@ -1228,12 +1275,15 @@ function settingsHTML() {
   for (const [p, P] of Object.entries(PROVIDERS)) {
     const c = S.catalog.providers[p];
     let status = '<span class="muted">Not set up</span>';
-    if (st.keys[p] && c) status = c.ok ? `<span class="ok">✓ ${c.models.length} free models</span>` : `<span class="err">✗ ${esc(c.error)}</span>`;
+    if (p === 'github' && st.keys[p] && !relayURL()) status = '<span class="err">Needs your relay address</span>';
+    else if (st.keys[p] && c) status = c.ok ? `<span class="ok">✓ ${c.models.length} free models</span>` : `<span class="err">✗ ${esc(c.error)}</span>`;
     else if (st.keys[p]) status = '<span class="muted">Key saved; not checked yet</span>';
     h += `<div class="card prov"><div class="row"><h3 class="grow">${esc(P.name)}</h3><span class="status">${status}</span></div>
       <p class="small muted" style="margin:4px 0 8px">${esc(P.gives)}<br>${esc(P.how)}</p>
-      <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste ${esc(P.short)} API key" data-key="${p}" value="${esc(st.keys[p])}" style="flex:1;min-width:0"></div>
-      <div class="row" style="margin-top:8px"><a class="btn sm" href="${P.keyUrl}" target="_blank" rel="noopener">Get free key ↗</a>
+      <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste ${esc(P.short)} ${p === 'github' ? 'token' : 'API key'}" data-key="${p}" value="${esc(st.keys[p])}" style="flex:1;min-width:0"></div>
+      ${p === 'github' ? `<div class="row" style="margin-top:8px"><input class="grow" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Relay address, e.g. magi-relay.you.workers.dev" data-relay="1" value="${esc(st.relay || '')}" style="flex:1;min-width:0"></div>` : ''}
+      <div class="row" style="margin-top:8px"><a class="btn sm" href="${P.keyUrl}" target="_blank" rel="noopener">Get free ${p === 'github' ? 'token' : 'key'} ↗</a>
+      ${p === 'github' ? `<a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Relay setup guide ↗</a>` : ''}
       ${st.keys[p] ? `<button class="btn sm" data-test="${p}">Test</button><button class="btn sm danger" data-clearkey="${p}">Remove</button>` : ''}</div>
       ${c?.models?.length ? `<details style="margin-top:8px"><summary>Show free models</summary><ul class="mlist">${[...c.models].sort((a, b) => b.score - a.score).map(m => `<li>${esc(m.name)} · ${esc(m.maker)}</li>`).join('')}</ul></details>` : ''}
     </div>`;
@@ -1539,11 +1589,12 @@ document.addEventListener('change', async e => {
     if (t.dataset.seat === 'M') S.settings.moderator = t.value; else S.settings.seats[Number(t.dataset.seat)] = t.value;
     saveSettings(); return render();
   }
-  if (t.dataset.key) {
-    const p = t.dataset.key;
-    S.settings.keys[p] = t.value.trim(); saveSettings();
+  if (t.dataset.key || t.dataset.relay) {
+    const p = t.dataset.key || 'github';
+    if (t.dataset.relay) S.settings.relay = t.value.trim(); else S.settings.keys[p] = t.value.trim();
+    saveSettings();
     delete S.catalog.providers[p];
-    if (S.settings.keys[p]) {
+    if (ready(p)) {
       toast(`Checking ${PROVIDERS[p].short} key…`);
       try {
         const models = await fetchProviderModels(p);
