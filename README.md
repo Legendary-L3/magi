@@ -20,7 +20,6 @@ MAGI uses only free tiers. Add your own free API keys in **Settings**; two or mo
 |---|---|---|
 | Google AI Studio | Gemini, Gemma | https://aistudio.google.com/apikey |
 | Groq | Llama, OpenAI GPT-OSS, Qwen | https://console.groq.com/keys |
-| GitHub Models | OpenAI GPT, Llama, DeepSeek, Phi, Grok… (free with a GitHub account, daily limits) | https://github.com/settings/personal-access-tokens/new |
 | Cerebras (optional, **paid only**) | Llama, Qwen, GPT-OSS, GLM (very fast) | https://cloud.cerebras.ai |
 | OpenRouter | DeepSeek, Qwen, GLM, Llama… ($0 models only) | https://openrouter.ai/keys |
 | Mistral (optional, **paid only**) | Mistral models. Its API now needs a paid plan; free Mistral models often appear via OpenRouter | https://console.mistral.ai/api-keys |

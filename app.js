@@ -19,14 +19,6 @@ const PROVIDERS = {
     how: 'Sign up → API Keys → "Create API Key". Free tier, no card.',
     gives: 'Llama, OpenAI GPT-OSS, Qwen and more — very fast',
   },
-  github: {
-    name: 'GitHub Models', short: 'GitHub',
-    base: 'https://models.github.ai/inference',
-    catalog: 'https://models.github.ai/catalog/models',
-    keyUrl: 'https://github.com/settings/personal-access-tokens/new',
-    how: 'Uses your GitHub account. Create a fine-grained token: give it any name, then under Permissions → Account permissions set "Models" to "Read-only" → Generate token. Free, with daily limits per model.',
-    gives: 'OpenAI GPT, Meta Llama, DeepSeek, Microsoft Phi, xAI Grok and more',
-  },
   cerebras: {
     name: 'Cerebras', short: 'Cerebras',
     base: 'https://api.cerebras.ai/v1',
@@ -49,23 +41,17 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.11';
+const APP_VERSION = '1.12';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
 const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
-  keys: { google: '', groq: '', github: '', cerebras: '', openrouter: '', mistral: '' },
+  keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
-// Used if GitHub's model list can't be loaded from the app.
-const GITHUB_FALLBACK = [
-  ['openai/gpt-4.1', 'OpenAI GPT-4.1'], ['openai/gpt-4.1-mini', 'OpenAI GPT-4.1 mini'], ['openai/gpt-4o', 'OpenAI GPT-4o'],
-  ['meta/Llama-4-Scout-17B-16E-Instruct', 'Llama 4 Scout'], ['deepseek/DeepSeek-V3-0324', 'DeepSeek V3'],
-  ['microsoft/Phi-4', 'Phi-4'], ['xai/grok-3-mini', 'Grok 3 mini'],
-];
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
 const CUSTOM_PRESETS = [
   { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
@@ -270,25 +256,6 @@ async function fetchProviderModels(p) {
       const out = m.architecture?.output_modalities || ['text'];
       return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
     }).map(m => mkModel(p, m.id, m.name));
-  }
-  if (p === 'github') {
-    let j;
-    try { j = await getJSON(P.catalog); } // public list: no token, so the browser sends a simpler request
-    catch (e) {
-      if (e.status === 401 || e.status === 403) j = await getJSON(P.catalog, key);
-      else if (classify(e).type === 'network') {
-        // The list address may refuse browser apps. Fall back to GitHub's main chat models.
-        return GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name));
-      } else throw e;
-    }
-    return (Array.isArray(j) ? j : j.data || j.models || []).filter(m => {
-      const out = m.supported_output_modalities || ['text'];
-      return out.includes('text') && !/embed/i.test(m.id) && !(m.tags || []).includes('embeddings');
-    }).map(m => {
-      const mm = mkModel(p, m.id, m.name);
-      if (m.rate_limit_tier === 'custom') mm.score -= 25; // very low daily limits
-      return mm;
-    });
   }
   if (p === 'google') {
     const j = await getJSON(P.base + '/models?pageSize=1000', key, true);
