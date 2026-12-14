@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.13';
+const APP_VERSION = '1.14';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -49,7 +49,7 @@ const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
   keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
-  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
+  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
@@ -72,6 +72,7 @@ function toast(msg, ms = 2600) {
 
 function inlineMd(s) {
   return s.replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/__([^_]+)__/g, '<strong>$1</strong>')
     .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>');
@@ -273,6 +274,8 @@ async function fetchProviderModels(p) {
     return list.filter(m => !/(embed|whisper|tts|guard)/i.test(m.id)).map(m => mkModel(p, m.id));
   }
   if (p === 'groq') {
+    S.catalog.groqSearch = list.filter(m => m.active !== false && /compound/i.test(m.id)).map(m => m.id)
+      .sort((a, b) => /mini/.test(a) - /mini/.test(b));
     return list.filter(m => m.active !== false && !/(whisper|tts|guard|playai|orpheus|compound|allam|prompt|safeguard)/i.test(m.id))
       .map(m => mkModel(p, m.id));
   }
@@ -373,12 +376,13 @@ function paced(p) {
 }
 
 // Gemini's own API (more reliable than its OpenAI-compatible endpoint).
-async function googleStream(target, messages, onDelta, signal, bump, key) {
+async function googleStream(target, messages, onDelta, signal, bump, key, opts = {}) {
   const P = PROVIDERS.google;
   const sys = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
   let contents = messages.filter(m => m.role !== 'system')
     .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
   const body = { contents, generationConfig: { temperature: 0.7 } };
+  if (opts.search) { body.tools = [{ google_search: {} }]; body.generationConfig.temperature = 0.2; }
   if (sys && /gemma/i.test(target.id)) contents[0].parts[0].text = sys + '\n\n' + contents[0].parts[0].text; // Gemma has no system role
   else if (sys) body.systemInstruction = { parts: [{ text: sys }] };
   const res = await fetch(`${P.base}/models/${encodeURIComponent(target.id)}:streamGenerateContent?alt=sse`, {
@@ -402,6 +406,9 @@ async function googleStream(target, messages, onDelta, signal, bump, key) {
       let j; try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
       if (Array.isArray(j)) j = j[0];
       if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
+      for (const c of j.candidates?.[0]?.groundingMetadata?.groundingChunks || []) {
+        if (c.web?.uri) opts.onSource?.({ url: c.web.uri, title: c.web.title || c.web.domain || 'source' });
+      }
       if (j.promptFeedback?.blockReason) blocked = 'Google blocked this prompt (' + j.promptFeedback.blockReason + ')';
       for (const part of j.candidates?.[0]?.content?.parts || []) {
         if (part.thought || !part.text) continue;
@@ -413,7 +420,7 @@ async function googleStream(target, messages, onDelta, signal, bump, key) {
   return full;
 }
 
-function chat(target, messages, onDelta, runSignal) {
+function chat(target, messages, onDelta, runSignal, opts = {}) {
   const P = prov(target.provider);
   const key = keyOf(target.provider);
   const ctrl = new AbortController();
@@ -425,13 +432,13 @@ function chat(target, messages, onDelta, runSignal) {
     if (!key && !P.custom) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
     await paced(target.provider);
     bump();
-    if (target.provider === 'google') return googleStream(target, messages, onDelta, ctrl.signal, bump, key);
+    if (target.provider === 'google') return googleStream(target, messages, onDelta, ctrl.signal, bump, key, opts);
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
     if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
     const res = await fetch(P.base + '/chat/completions', {
       method: 'POST', headers, signal: ctrl.signal,
-      body: JSON.stringify({ model: target.id, messages, stream: true, temperature: 0.7 }),
+      body: JSON.stringify({ model: target.id, messages, stream: true, temperature: opts.search ? 0.2 : 0.7 }),
     });
     if (!res.ok) {
       let j = null; try { j = await res.json(); } catch {}
@@ -552,7 +559,8 @@ function moderatorMessages(rec) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
   const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}\n\n` +
+  const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -610,7 +618,7 @@ async function startDebate() {
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
     rounds: S.settings.rounds, words: LENGTHS[S.settings.length] || 250,
-    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace,
+    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck,
     seats: picked, devilIdx: picked[picked.length - 1].idx,
     moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -653,7 +661,7 @@ async function startFollowUp(parent) {
     id: uid(), createdAt: Date.now(), question: q,
     parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
     rounds: parent.rounds, words: parent.words || LENGTHS[S.settings.length] || 250,
-    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace,
+    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck,
     seats, devilIdx: seats[seats.length - 1].idx,
     moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -692,6 +700,7 @@ async function runDebate(rec) {
       await Promise.all(jobs);
       await DB.put(rec);
     }
+    if (!S.run.stopped && rec.factCheck) await runFactCheck(rec);
     if (!S.run.stopped) await runSummary(rec);
   } catch (e) {
     console.error(e);
@@ -704,6 +713,75 @@ async function runDebate(rec) {
     await DB.put(rec);
     render();
   }
+}
+
+// ---------------------------------------------------------------- live fact-check
+const FC_COLOR = '#4fd1a5';
+function factCheckers() {
+  const out = [];
+  if (S.settings.keys.google) {
+    const gem = (S.catalog.providers.google?.models || []).filter(m => /^gemini/.test(m.id) && !benched(ref(m)) && !benched('search:' + ref(m)))
+      .sort((a, b) => b.score - a.score).slice(0, 2);
+    out.push(...gem.map(m => ({ provider: 'google', id: m.id, name: m.name + ' + Google Search', ref: 'search:' + ref(m) })));
+  }
+  if (S.settings.keys.groq) {
+    for (const id of S.catalog.groqSearch || []) {
+      const r = 'search:groq|' + id;
+      if (!benched(r)) out.push({ provider: 'groq', id, name: prettyName(id) + ' (web search)', ref: r });
+    }
+  }
+  return out;
+}
+function factCheckMessages(rec, checker) {
+  const today = new Date().toDateString();
+  const sources = checker.provider === 'google'
+    ? 'Do not write URLs yourself; your sources are attached automatically.'
+    : 'After each item, add the source as a Markdown link, e.g. [example.com](https://example.com/page).';
+  const sys = `You are a careful fact-checker with live web search. Today is ${today}. Search the web before judging each claim. Never mark something confirmed without finding it.`;
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate transcript:\n\n${transcript(rec, Infinity)}\n\n` +
+    'Pick up to 6 FACTUAL claims from the debate that matter most for the answer, especially anything that changes over time ' +
+    '(prices, free tiers, availability, limits, laws, dates, numbers, recent events). Ignore opinions and predictions. ' +
+    'Search the web to check each one. Reply in Markdown, under 350 words:\n' +
+    '## Fact-check\n- ✅ **Claim** (Seat N): what you found\n- ❌ **Claim** (Seat N): what is actually true\n- ❓ **Claim** (Seat N): could not verify, and why\n' +
+    `**Bottom line:** one sentence on whether the debate's key facts hold up.\n${sources}`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+async function runFactCheck(rec) {
+  if (!rec.feed.some(r => r.turns.some(t => t.status === 'done'))) return;
+  if (catalogStale() || (S.settings.keys.groq && !S.catalog.groqSearch)) await refreshCatalog();
+  const checkers = factCheckers();
+  const fc = rec.factcheck = { id: 'factcheck', label: 'Fact-check', color: FC_COLOR, text: '', status: 'streaming', notes: [], errors: [], sources: [] };
+  if (!checkers.length) {
+    fc.status = 'skipped';
+    fc.notes.push('Skipped: live fact-checking needs a Google or Groq key (and a model with web search that is not taking a break).');
+    refresh(rec); return;
+  }
+  for (const c of checkers) {
+    if (!S.run || S.run.stopped) { fc.status = 'stopped'; refresh(rec); return; }
+    Object.assign(fc, { modelName: c.name, provider: c.provider, text: '', status: 'streaming', sources: [] });
+    refresh(rec);
+    try {
+      const seen = new Set();
+      const full = await chat(c, factCheckMessages(rec, c), d => { fc.text += d; patch(rec, fc); }, S.run.ctrl.signal, {
+        search: true,
+        onSource: src => { if (!seen.has(src.url)) { seen.add(src.url); fc.sources.push(src); } },
+      });
+      const clean = stripThink(full);
+      if (!clean) { const e = new Error('The fact-checker returned an empty answer'); e.kind = 'empty'; throw e; }
+      fc.text = clean; fc.status = 'done';
+      refresh(rec); DB.put(rec).catch(() => {});
+      return;
+    } catch (err) {
+      if (!S.run || S.run.stopped) { fc.status = 'stopped'; refresh(rec); return; }
+      const f = classify(err);
+      if (f.type !== 'auth' && f.type !== 'noplan') bench(c.ref, f);
+      fc.errors.push(`${c.name}: ${f.detail}`);
+      fc.notes.push(`${c.name} ${f.label}.`);
+    }
+  }
+  fc.status = 'skipped';
+  fc.notes.push('Fact-check skipped: no web-search model could finish it. The verdict is based on the debate alone.');
+  refresh(rec); DB.put(rec).catch(() => {});
 }
 
 async function runSummary(rec) {
@@ -965,9 +1043,10 @@ function setupHTML() {
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
       ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
+      ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
     <button id="startBtn" class="btn primary block" data-act="start"${S.run ? ' disabled' : ''}>Start debate</button>
-    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * st.rounds + 1} free requests · keep MAGI open while it runs</p>`;
+    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * st.rounds + 1 + (st.factCheck ? 1 : 0)} free requests · keep MAGI open while it runs</p>`;
   return h;
 }
 
@@ -1006,6 +1085,16 @@ function debateHTML(rec) {
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
       ${errorsHTML(s)}
       <div class="body">${bodyHTML(s)}</div></section>`;
+  }
+  const fc = rec.factcheck;
+  if (fc) {
+    const st = fc.status === 'skipped' ? 'skipped' : statusHTML(fc);
+    h += `<section class="verdict factcheck" data-turn="factcheck"><div class="vh">🔎 LIVE FACT-CHECK <span class="model">${esc(fc.modelName || '')} ${st}</span></div>
+      ${fc.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      ${errorsHTML(fc)}
+      <div class="body">${fc.text || fc.status === 'streaming' ? bodyHTML(fc) : ''}</div>
+      ${fc.sources?.length ? `<details class="sources"><summary>Sources (${fc.sources.length})</summary><ol>${fc.sources.slice(0, 15).map(x => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></li>`).join('')}</ol></details>` : ''}
+    </section>`;
   }
   const actions = [];
   if (!running) {
@@ -1049,7 +1138,7 @@ function benchHTML() {
   if (!list.length) return '';
   return `<div class="card warn" style="margin-top:12px"><b>Taking a break (${list.length})</b>
     <p class="small muted" style="margin:4px 0">These models failed recently, so Auto skips them until the time shown.</p>
-    <ul class="mlist">${list.map(([r, b]) => `<li><b>${esc(refName(r))}</b> (${esc(prov(r.split('|')[0]).short)}): ${esc(b.why)}, until ${fmtDate(b.until)}<br><span style="overflow-wrap:anywhere">${esc(String(b.detail || '').slice(0, 160))}</span></li>`).join('')}</ul>
+    <ul class="mlist">${list.map(([r, b]) => `<li><b>${esc(refName(r))}${r.startsWith('search:') ? ' (web search)' : ''}</b> (${esc(prov(r.replace(/^search:/, '').split('|')[0]).short)}): ${esc(b.why)}, until ${fmtDate(b.until)}<br><span style="overflow-wrap:anywhere">${esc(String(b.detail || '').slice(0, 160))}</span></li>`).join('')}</ul>
     <button class="btn sm" data-act="unbench" style="margin-top:8px">Give them another chance</button></div>`;
 }
 function settingsHTML() {
@@ -1080,7 +1169,8 @@ function settingsHTML() {
       <div class="row"><button class="btn sm" data-ctest="${c.id}">Test</button><button class="btn sm" data-cedit="${c.id}">Edit</button><button class="btn sm danger" data-cdel="${c.id}">Remove</button></div></div>`).join('')}
     <button class="btn block" data-act="addCustom">+ Add custom AI</button>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
-      ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}</div>
+      ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}
+      ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}</div>
     <h2>Your data</h2><div class="card stack">
       <p class="small muted" style="margin:0">Debates are stored in this app on this iPhone. Back them up to the Files app now and then.</p>
       ${toggleHTML('exportKeys', 'Include API keys in backups', 'Off is safer if you share the backup file.')}
@@ -1192,6 +1282,10 @@ async function switchTab(tab) {
 function debateMarkdown(rec) {
   let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI debate_\n\n`;
   if (rec.summary?.text) out += `## MAGI verdict (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
+  if (rec.factcheck?.status === 'done') {
+    out += `## Live fact-check (${rec.factcheck.modelName})\n\n${rec.factcheck.text}\n\n`;
+    if (rec.factcheck.sources?.length) out += rec.factcheck.sources.map((x, i) => `${i + 1}. [${x.title}](${x.url})`).join('\n') + '\n\n';
+  }
   for (const r of rec.feed) {
     out += `---\n\n## Round ${r.n}: ${r.title}\n\n`;
     for (const t of r.turns) {

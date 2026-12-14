@@ -13,6 +13,8 @@ Type a question or scenario. Four free AI models from different companies argue 
 
 **Follow-up:** after a debate, tap **↪ Follow-up** to ask the same panel a new question. They see the earlier verdict and their final positions, so the new debate builds on the first. Follow-ups link back to the original and can themselves be followed up.
 
+**Live fact-check (optional):** after the debate, a model with live web search (Gemini + Google Search, or Groq's web-search model as a backup) checks the key facts, marks each ✅ / ❌ / ❓, and lists tappable sources. The verdict then uses the results. It costs 1 extra request, from the free search allowance.
+
 Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
 
 ## Free models only
