@@ -25,6 +25,11 @@ MAGI uses only free tiers. Add your own free API keys in **Settings**; two or mo
 
 Before each debate, MAGI re-checks which models are still free (if the list is over an hour old). A model that is no longer free is swapped for another, preferring a different company.
 
+## Add your own AI
+Want an AI that isn't on the list? **Settings → Your own AIs → Add custom AI.** Any service with an OpenAI-compatible API works: enter its address (base URL), key and model names, or tap **Load this service's model list** to pick from it. Quick-fill buttons are included for Cerebras, SambaNova, Hugging Face and GitHub Models, which all have free tiers. Custom AIs show up in every seat and in Auto. MAGI can't tell whether a custom AI is free, so check its pricing yourself.
+
+Note: a few services block apps that run in a browser. If **Test** says it couldn't connect, that service can't be used from MAGI.
+
 ## When a model hits its limit mid-debate
 - **Auto-replace off (default):** the debate pauses and asks you whether to bring in a replacement (it reads the debate so far), continue without that model, or try again.
 - **Auto-replace on:** MAGI swaps in a replacement without asking and notes it in the transcript.

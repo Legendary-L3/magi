@@ -42,7 +42,15 @@ const DEFAULTS = {
   keys: { google: '', groq: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
+  custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
+// Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
+const CUSTOM_PRESETS = [
+  { name: 'Cerebras', base: 'https://api.cerebras.ai/v1', keyUrl: 'https://cloud.cerebras.ai' },
+  { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
+  { name: 'Hugging Face', base: 'https://router.huggingface.co/v1', keyUrl: 'https://huggingface.co/settings/tokens' },
+  { name: 'GitHub Models', base: 'https://models.github.ai/inference', keyUrl: 'https://github.com/settings/tokens' },
+];
 
 // ---------------------------------------------------------------- utils
 const $ = (s, r = document) => r.querySelector(s);
@@ -122,6 +130,7 @@ function loadSettings() {
       ...structuredClone(DEFAULTS), ...s,
       keys: { ...DEFAULTS.keys, ...(s.keys || {}) },
       seats: Array.isArray(s.seats) && s.seats.length === 4 ? s.seats : [...DEFAULTS.seats],
+      custom: Array.isArray(s.custom) ? s.custom : [],
     };
   } catch { return structuredClone(DEFAULTS); }
 }
@@ -189,6 +198,25 @@ const mkModel = (provider, id, name) => ({
 });
 const ref = m => m.provider + '|' + m.id;
 const refName = r => prettyName(String(r).split('|').slice(1).join('|'));
+
+// Built-in providers and your own custom AIs share one lookup.
+const customOf = p => S.settings.custom.find(c => c.id === p);
+function prov(p) {
+  if (PROVIDERS[p]) return PROVIDERS[p];
+  const c = customOf(p);
+  return c ? { name: c.name, short: c.name, base: c.base.replace(/\/+$/, ''), custom: true } : { name: 'Removed AI', short: 'Removed AI', base: '', custom: true };
+}
+const keyOf = p => PROVIDERS[p] ? S.settings.keys[p] : (customOf(p)?.key || '');
+function customModels() {
+  const out = [];
+  for (const c of S.settings.custom) for (const id of c.models || []) {
+    const m = mkModel(c.id, id);
+    m.score += 15; // you added it on purpose, so Auto favours it
+    m.custom = true;
+    out.push(m);
+  }
+  return out;
+}
 
 function apiError(status, j, fallback) {
   if (Array.isArray(j)) j = j[0];
@@ -268,6 +296,7 @@ const catalogStale = () => Date.now() - (S.catalog.fetchedAt || 0) > CATALOG_MAX
 function availableModels() {
   const out = [];
   for (const p of Object.keys(PROVIDERS)) if (S.settings.keys[p]) out.push(...(S.catalog.providers[p]?.models || []));
+  out.push(...customModels());
   return out;
 }
 const findModel = r => availableModels().find(m => ref(m) === r) || null;
@@ -307,17 +336,18 @@ function planTable() {
 
 // ---------------------------------------------------------------- AI calls
 function chat(target, messages, onDelta, runSignal) {
-  const P = PROVIDERS[target.provider];
-  const key = S.settings.keys[target.provider];
+  const P = prov(target.provider);
+  const key = keyOf(target.provider);
   const ctrl = new AbortController();
   const onAbort = () => ctrl.abort();
   runSignal?.addEventListener('abort', onAbort);
   let idle, timedOut = false;
   const bump = () => { clearTimeout(idle); idle = setTimeout(() => { timedOut = true; ctrl.abort(); }, 120000); };
   return (async () => {
-    if (!key) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
+    if (!key && !P.custom) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
     bump();
-    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key };
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = 'Bearer ' + key;
     if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
     const res = await fetch(P.base + '/chat/completions', {
       method: 'POST', headers, signal: ctrl.signal,
@@ -456,7 +486,7 @@ async function startDebate() {
   if (S.run) return toast('A debate is already running');
   const q = S.draft.trim();
   if (!q) return toast('Type a question or scenario first');
-  if (!Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key first'); return switchTab('settings'); }
+  if (!availableModels().length && !Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key or custom AI first'); return switchTab('settings'); }
   const btn = $('#startBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
   if (catalogStale()) await refreshCatalog();
@@ -570,7 +600,7 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
         const old = target.name;
         applyModel(target, d.model);
         if (n) { target.joinedRound = n; target.replacing = old; }
-        const msg = `${old} ${f.label}. ${d.auto ? 'Automatically replaced' : 'Replaced'} by ${d.model.name} (${PROVIDERS[d.model.provider].short}).`;
+        const msg = `${old} ${f.label}. ${d.auto ? 'Automatically replaced' : 'Replaced'} by ${d.model.name} (${prov(d.model.provider).short}).`;
         turn.notes.push(msg);
         rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
         continue;
@@ -634,11 +664,11 @@ function showFailureModal(rec, target, where, f) {
     const left = rec.seats.filter(s => s.status === 'active' && s !== target).length;
     document.title = '⚠ MAGI needs you';
     try { navigator.vibrate?.(200); } catch {}
-    const opts = cands.map((m, i) => `<option value="${i}">${esc(m.name)} · ${esc(m.maker)} (${esc(PROVIDERS[m.provider].short)})${i === 0 ? ' (suggested)' : ''}</option>`).join('');
+    const opts = cands.map((m, i) => `<option value="${i}">${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${i === 0 ? ' (suggested)' : ''}</option>`).join('');
     const el = $('#modal');
     el.innerHTML = `<div class="sheet">
       <h3>⚠️ ${esc(target.label)} needs a decision</h3>
-      <p><b style="color:${target.color}">${esc(target.name)}</b> (${esc(PROVIDERS[target.provider].short)}) ${esc(f.label)} during ${esc(where)}.</p>
+      <p><b style="color:${target.color}">${esc(target.name)}</b> (${esc(prov(target.provider).short)}) ${esc(f.label)} during ${esc(where)}.</p>
       <div class="detail">${esc(f.detail)}</div>
       ${cands.length ? `
         <label class="small muted">Bring in a replacement. It reads the debate so far before it speaks.</label>
@@ -718,6 +748,12 @@ function modelOptions(selected, autoLabel) {
     }
     h += '</optgroup>';
   }
+  for (const c of S.settings.custom) {
+    if (!c.models?.length) continue;
+    h += `<optgroup label="${esc(c.name)} (custom)">`;
+    for (const id of c.models) { const r = c.id + '|' + id; h += `<option value="${esc(r)}"${r === selected ? ' selected' : ''}>${esc(prettyName(id))}</option>`; }
+    h += '</optgroup>';
+  }
   if (selected !== 'auto' && !findModel(selected)) h += `<option value="${esc(selected)}" selected>⚠ ${esc(refName(selected))} (no longer available)</option>`;
   return h;
 }
@@ -729,7 +765,7 @@ const autoReplaceHTML = () => toggleHTML('autoReplace', 'Auto-replace models',
 
 function setupHTML() {
   const st = S.settings;
-  const keyCount = Object.values(st.keys).filter(Boolean).length;
+  const keyCount = Object.values(st.keys).filter(Boolean).length + st.custom.length;
   const plan = planTable();
   const nModels = availableModels().length;
   let h = '';
@@ -747,10 +783,10 @@ function setupHTML() {
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
     h += `<div class="seat" style="--c:${SEAT_COLORS[i]}"><span class="dot"></span><span class="lbl">Seat ${i + 1}</span>
-      <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${PROVIDERS[m.provider].short})` : 'Auto: (empty seat)')}</select></div>`;
+      <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${prov(m.provider).short})` : 'Auto: (empty seat)')}</select></div>`;
   }
   h += `<div class="seat" style="--c:${MOD_COLOR}"><span class="dot"></span><span class="lbl">Moderator</span>
-      <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${PROVIDERS[plan.moderator.provider].short})` : 'Auto')}</select></div>`;
+      <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${prov(plan.moderator.provider).short})` : 'Auto')}</select></div>`;
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
     <h2>Options</h2><div class="card">
@@ -778,7 +814,7 @@ function statusHTML(t) {
 }
 function turnHTML(t) {
   return `<article class="turn ${t.status}" data-turn="${t.id}" style="--c:${t.color}">
-    <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(PROVIDERS[t.provider]?.short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
+    <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(prov(t.provider).short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
     ${t.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
     <div class="body">${bodyHTML(t)}</div></article>`;
 }
@@ -845,6 +881,12 @@ function settingsHTML() {
   const at = S.catalog.fetchedAt ? fmtDate(S.catalog.fetchedAt) : 'never';
   h += `<div class="row"><button class="btn" data-act="refreshModels">↻ Re-check free models</button><span class="small muted">Last checked: ${at}</span></div>
     <p class="small muted">MAGI also re-checks automatically before a debate if the list is over an hour old, and swaps out models that are no longer free.</p>
+    <h2>Your own AIs</h2>
+    <p class="small muted">Add any AI that isn't on the list above. It needs an OpenAI-compatible API (most services have one): its address, a key, and the model names you want.</p>
+    ${st.custom.map(c => `<div class="card prov"><div class="row"><h3 class="grow">${esc(c.name)} <span class="badge">custom</span></h3></div>
+      <p class="small muted" style="margin:4px 0 8px;overflow-wrap:anywhere">${esc(c.base)}<br>${c.models.length ? c.models.map(esc).join(', ') : '<span class="err">No models added yet</span>'}</p>
+      <div class="row"><button class="btn sm" data-ctest="${c.id}">Test</button><button class="btn sm" data-cedit="${c.id}">Edit</button><button class="btn sm danger" data-cdel="${c.id}">Remove</button></div></div>`).join('')}
+    <button class="btn block" data-act="addCustom">+ Add custom AI</button>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
       ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}</div>
     <h2>Your data</h2><div class="card stack">
@@ -855,6 +897,93 @@ function settingsHTML() {
     </div>
     <p class="small muted" style="text-align:center">MAGI v1 · free models only · nothing leaves this device except your prompts to the AI providers.</p>`;
   return h;
+}
+
+// ---------------------------------------------------------------- custom AIs
+function explainFetchError(e) {
+  const c = classify(e);
+  if (c.type === 'network') return "Couldn't connect. Check the address. Some services also block apps that run in a browser, and those can't be used here.";
+  return e.message || String(e);
+}
+async function testCustom(c, btn) {
+  if (!c) return;
+  if (!c.models.length) return toast('Add at least one model name first', 3500);
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing…'; }
+  const target = { provider: c.id, id: c.models[0] };
+  try {
+    const out = await chat(target, [{ role: 'user', content: 'Reply with just the word OK.' }], () => {}, null);
+    toast(`${c.name} works ✓ (${c.models[0]} replied: "${stripThink(out).slice(0, 40)}")`, 4000);
+  } catch (e) { toast(`${c.name}: ${explainFetchError(e)}`, 6000); }
+  if (btn) { btn.disabled = false; btn.textContent = 'Test'; }
+}
+function customForm(existing) {
+  const c = existing ? { ...existing, models: [...existing.models] } : { id: 'c_' + uid(), name: '', base: '', key: '', models: [] };
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>${existing ? 'Edit' : 'Add'} custom AI</h3>
+    ${existing ? '' : `<div class="small muted" style="margin-bottom:6px">Quick fill (all have free tiers):</div>
+      <div class="row" style="margin-bottom:12px">${CUSTOM_PRESETS.map((p, i) => `<button class="btn sm" data-preset="${i}">${esc(p.name)}</button>`).join('')}</div>`}
+    <div class="stack">
+      <label class="small muted">Name<input type="text" id="cName" value="${esc(c.name)}" placeholder="e.g. Cerebras"></label>
+      <label class="small muted">API address (base URL)<input type="text" id="cBase" value="${esc(c.base)}" placeholder="https://api.example.com/v1" autocapitalize="off" spellcheck="false"></label>
+      <label class="small muted">API key <span id="cKeyLink"></span><input type="password" id="cKey" value="${esc(c.key)}" placeholder="Paste key (leave blank if none needed)" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="small muted">Model names, one per line<textarea id="cModels" placeholder="e.g. llama-3.3-70b" autocapitalize="off" spellcheck="false" style="min-height:80px">${esc(c.models.join('\n'))}</textarea></label>
+      <button class="btn" data-c="load">Load this service's model list</button>
+      <div id="cList"></div>
+      <button class="btn primary block" data-c="save">Save</button>
+      <button class="btn block" data-c="cancel">Cancel</button>
+    </div>
+    <p class="small muted">Custom AIs are always available to Auto and to every seat. MAGI can't tell whether a custom AI is free, so check its pricing yourself.</p></div>`;
+  el.classList.remove('hidden');
+  const read = () => {
+    c.name = $('#cName').value.trim(); c.base = $('#cBase').value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+    c.key = $('#cKey').value.trim();
+    c.models = [...new Set($('#cModels').value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean))];
+  };
+  el.onclick = async e => {
+    const pr = e.target.closest('[data-preset]');
+    if (pr) {
+      const p = CUSTOM_PRESETS[Number(pr.dataset.preset)];
+      $('#cName').value = p.name; $('#cBase').value = p.base;
+      $('#cKeyLink').innerHTML = `· <a href="${p.keyUrl}" target="_blank" rel="noopener">get a key ↗</a>`;
+      return;
+    }
+    const b = e.target.closest('[data-c]'); if (!b) return;
+    const a = b.dataset.c;
+    if (a === 'cancel') { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    read();
+    if (a === 'load') {
+      if (!/^https:\/\//.test(c.base)) return toast('Enter an API address starting with https://');
+      b.disabled = true; b.textContent = 'Loading…';
+      try {
+        const j = await getJSON(c.base + '/models', c.key);
+        const ids = (Array.isArray(j) ? j : j.data || j.models || []).map(m => typeof m === 'string' ? m : m.id || m.name).filter(Boolean).sort();
+        if (!ids.length) throw new Error('The service returned no models');
+        const chosen = new Set(c.models);
+        $('#cList').innerHTML = `<div class="small muted">Tap to add or remove (${ids.length} models):</div>
+          <input type="text" id="cFilter" placeholder="Filter…" style="margin:6px 0">
+          <div id="cIds" style="max-height:240px;overflow-y:auto">${ids.map(id => `<label class="toggle" style="padding:6px 0" data-id="${esc(id.toLowerCase())}"><span class="small" style="overflow-wrap:anywhere">${esc(id)}</span><input type="checkbox" data-mid="${esc(id)}"${chosen.has(id) ? ' checked' : ''}></label>`).join('')}</div>`;
+        $('#cFilter').oninput = ev => { const q = ev.target.value.toLowerCase(); document.querySelectorAll('#cIds [data-id]').forEach(r => { r.style.display = r.dataset.id.includes(q) ? '' : 'none'; }); };
+        $('#cIds').onchange = ev => {
+          const id = ev.target.dataset.mid; if (!id) return;
+          read(); const set = new Set(c.models);
+          ev.target.checked ? set.add(id) : set.delete(id);
+          $('#cModels').value = [...set].join('\n');
+        };
+      } catch (er) { toast('Could not load models: ' + explainFetchError(er), 6000); }
+      b.disabled = false; b.textContent = "Load this service's model list";
+      return;
+    }
+    if (a === 'save') {
+      if (!c.name) return toast('Give it a name');
+      if (!/^https:\/\//.test(c.base)) return toast('The API address must start with https://');
+      if (!c.models.length) return toast('Add at least one model name');
+      const i = S.settings.custom.findIndex(x => x.id === c.id);
+      if (i >= 0) S.settings.custom[i] = c; else S.settings.custom.push(c);
+      saveSettings(); el.classList.add('hidden'); el.innerHTML = '';
+      render(); toast(`${c.name} saved. Testing…`);
+      testCustom(c, null);
+    }
+  };
 }
 
 // ---------------------------------------------------------------- actions
@@ -906,7 +1035,7 @@ async function shareDebate(rec) {
 async function exportData() {
   const debates = await DB.all();
   const settings = { ...S.settings };
-  if (!S.settings.exportKeys) settings.keys = {};
+  if (!S.settings.exportKeys) { settings.keys = {}; settings.custom = settings.custom.map(c => ({ ...c, key: '' })); }
   const json = JSON.stringify({ app: 'magi', version: 1, exportedAt: new Date().toISOString(), settings, debates }, null, 2);
   const name = `magi-backup-${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([json], name, { type: 'application/json' });
@@ -927,7 +1056,12 @@ async function importData(file) {
     if (j.settings) {
       const keys = { ...S.settings.keys };
       for (const [p, k] of Object.entries(j.settings.keys || {})) if (k) keys[p] = k;
-      S.settings = { ...S.settings, ...j.settings, keys };
+      const custom = [...S.settings.custom];
+      for (const c of j.settings.custom || []) {
+        const i = custom.findIndex(x => x.id === c.id);
+        if (i < 0) custom.push(c); else custom[i] = { ...c, key: c.key || custom[i].key };
+      }
+      S.settings = { ...S.settings, ...j.settings, keys, custom };
       saveSettings();
     }
     toast(`Imported ${n} debate${n === 1 ? '' : 's'}`);
@@ -964,8 +1098,19 @@ document.addEventListener('click', async e => {
   }
   const ck = t.closest('[data-clearkey]');
   if (ck) { S.settings.keys[ck.dataset.clearkey] = ''; delete S.catalog.providers[ck.dataset.clearkey]; saveSettings(); saveCatalog(); return render(); }
+  const ce = t.closest('[data-cedit]');
+  if (ce) return customForm(customOf(ce.dataset.cedit));
+  const cd = t.closest('[data-cdel]');
+  if (cd) {
+    const c = customOf(cd.dataset.cdel);
+    if (c && confirm(`Remove ${c.name}?`)) { S.settings.custom = S.settings.custom.filter(x => x !== c); saveSettings(); render(); }
+    return;
+  }
+  const ct = t.closest('[data-ctest]');
+  if (ct) return testCustom(customOf(ct.dataset.ctest), ct);
   const act = t.closest('[data-act]')?.dataset.act;
   if (!act) return;
+  if (act === 'addCustom') return customForm(null);
   if (act === 'start') return startDebate();
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
