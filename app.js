@@ -30,8 +30,8 @@ const PROVIDERS = {
     name: 'Mistral', short: 'Mistral',
     base: 'https://api.mistral.ai/v1',
     keyUrl: 'https://console.mistral.ai/api-keys',
-    how: 'Sign up → in Mistral Studio, activate your workspace on the free plan (phone check) → create an API key after activating.',
-    gives: 'Mistral models (optional)',
+    how: 'Mistral now requires a paid plan for API use, so leave this empty to stay free. Free Mistral models often appear under OpenRouter instead.',
+    gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
