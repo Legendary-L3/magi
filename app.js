@@ -30,7 +30,7 @@ const PROVIDERS = {
     name: 'Mistral', short: 'Mistral',
     base: 'https://api.mistral.ai/v1',
     keyUrl: 'https://console.mistral.ai/api-keys',
-    how: 'Sign up → pick the free "Experiment" plan (phone check) → API Keys.',
+    how: 'Sign up → in Mistral Studio, activate your workspace on the free plan (phone check) → create an API key after activating.',
     gives: 'Mistral models (optional)',
   },
 };
@@ -305,7 +305,7 @@ function allModels() {
   return out;
 }
 // Models that recently failed are benched for a while so Auto doesn't keep picking them.
-const BENCH = { notfree: 7 * 864e5, unavailable: 7 * 864e5, limit: 12 * 36e5, error: 36e5, empty: 36e5, timeout: 18e5, network: 9e5 };
+const BENCH = { busy: 5 * 6e4, notfree: 7 * 864e5, unavailable: 7 * 864e5, limit: 12 * 36e5, error: 36e5, empty: 36e5, timeout: 18e5, network: 9e5 };
 const benched = r => { const b = S.catalog.bad?.[r]; return b && b.until > Date.now() ? b : null; };
 function bench(r, f) {
   if (!BENCH[f.type]) return;
@@ -460,13 +460,16 @@ function classify(e) {
   let type = 'error';
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
+  else if (/subscription|activate|no active plan|payment required|billing/i.test(msg) && st !== 429) type = 'noplan';
+  else if (st === 503 || st === 529 || /high demand|overloaded|try again later|temporarily unavailable|capacity/i.test(msg)) type = 'busy';
   else if (/limit:\s*0\b|free.?tier.*not|not available.*free|no longer available to new users/i.test(msg)) type = 'notfree';
   else if (st === 429 || st === 402 || st === 413 || /rate.?limit|quota|exhaust|too many requests|limit exceeded|insufficient credits/i.test(msg)) type = 'limit';
   else if (st === 401 || st === 403) type = 'auth';
   else if (st === 404 || (st === 400 && /model/i.test(msg) && /(not|invalid|unknown|exist|support|decommission|deprecat)/i.test(msg))) type = 'unavailable';
   else if (e instanceof TypeError || /network|load failed|failed to fetch/i.test(msg)) type = 'network';
   const labels = {
-    limit: 'hit its usage limit', notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
+    limit: 'hit its usage limit', busy: 'is overloaded right now (busy servers)',
+    noplan: "was refused: this account isn't activated for API use yet", notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
     network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
   };
   // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
@@ -664,13 +667,13 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
       rec.providerFails = rec.providerFails || {};
       // Usage limits at OpenRouter and Mistral apply to the whole account, so one limit rules out the provider.
       const accountWide = f.type === 'limit' && f.daily && (target.provider === 'openrouter' || target.provider === 'mistral');
-      rec.providerFails[target.provider] = (rec.providerFails[target.provider] || 0) + (accountWide || ['auth', 'network'].includes(f.type) ? 2 : 1);
+      rec.providerFails[target.provider] = (rec.providerFails[target.provider] || 0) + (accountWide || ['auth', 'noplan', 'network'].includes(f.type) ? 2 : 1);
       // iPhone pauses web apps in the background, which kills open requests. Quietly retry those.
       if ((f.type === 'network' || f.type === 'timeout') && S.lastHidden >= started && quietRetries < 2) {
         quietRetries++; await waitVisible(); continue;
       }
       // A short rate limit (too many requests per second/minute): wait a moment and try the same model again.
-      if (f.type === 'limit' && !f.daily && rateRetries < 2) {
+      if (((f.type === 'limit' && !f.daily) || f.type === 'busy') && rateRetries < 2) {
         rateRetries++;
         turn.text = ''; turn.status = 'streaming'; patch(rec, turn);
         await new Promise(r => setTimeout(r, 4000 * rateRetries));
@@ -687,7 +690,7 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
       if (d.action === 'stop' || !S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
       if (d.action === 'retry') { turn.notes.push(`${target.name} ${f.label}. Trying again.`); (turn.errors = turn.errors || []).push(`${target.name}: ${f.detail}`); continue; }
       rec.failedRefs.push(target.ref);
-      if (f.type !== 'auth') bench(target.ref, f);
+      if (f.type !== 'auth' && f.type !== 'noplan') bench(target.ref, f);
       (turn.errors = turn.errors || []).push(`${target.name}: ${f.detail}`);
       if (d.action === 'replace') {
         const old = target.name;
@@ -1204,7 +1207,7 @@ document.addEventListener('click', async e => {
         await chat(best, [{ role: 'user', content: 'Reply with just the word OK.' }], () => {}, null);
         toast(`${PROVIDERS[p].short} works ✓ ${best.name} replied (${models.length} free models)`, 4000);
       } catch (er) {
-        const f = classify(er); bench(ref(best), f);
+        const f = classify(er); if (f.type !== 'auth' && f.type !== 'noplan') bench(ref(best), f);
         toast(`${PROVIDERS[p].short}: list OK, but ${best.name} ${f.label}: ${f.detail.slice(0, 160)}`, 8000);
       }
     } catch (er) {
