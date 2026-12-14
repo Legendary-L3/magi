@@ -19,6 +19,14 @@ const PROVIDERS = {
     how: 'Sign up → API Keys → "Create API Key". Free tier, no card.',
     gives: 'Llama, OpenAI GPT-OSS, Qwen and more — very fast',
   },
+  github: {
+    name: 'GitHub Models', short: 'GitHub',
+    base: 'https://models.github.ai/inference',
+    catalog: 'https://models.github.ai/catalog/models',
+    keyUrl: 'https://github.com/settings/personal-access-tokens/new',
+    how: 'Uses your GitHub account. Create a fine-grained token: give it any name, then under Permissions → Account permissions set "Models" to "Read-only" → Generate token. Free, with daily limits per model.',
+    gives: 'OpenAI GPT, Meta Llama, DeepSeek, Microsoft Phi, xAI Grok and more',
+  },
   cerebras: {
     name: 'Cerebras', short: 'Cerebras',
     base: 'https://api.cerebras.ai/v1',
@@ -46,7 +54,7 @@ const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
 const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
-  keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
+  keys: { google: '', groq: '', github: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
@@ -55,7 +63,6 @@ const DEFAULTS = {
 const CUSTOM_PRESETS = [
   { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
   { name: 'Hugging Face', base: 'https://router.huggingface.co/v1', keyUrl: 'https://huggingface.co/settings/tokens' },
-  { name: 'GitHub Models', base: 'https://models.github.ai/inference', keyUrl: 'https://github.com/settings/tokens' },
 ];
 
 // ---------------------------------------------------------------- utils
@@ -183,7 +190,7 @@ function scoreOf(id) {
   if (m) { const b = parseFloat(m[1]); sc += b >= 100 ? 30 : b >= 60 ? 20 : b >= 25 ? 8 : b >= 10 ? 0 : -25; }
   const bonus = [
     [/gemini-[\d.]+-flash(?!-lite)/, 45], [/gemini-flash-latest/, 50], [/gemini.*flash-lite/, 20], [/gemini-[\d.]+-pro/, 40],
-    [/deepseek.*(r1|v3|chat)/, 45], [/kimi-k2/, 40], [/gpt-oss-120b/, 35], [/gpt-oss-20b/, 10],
+    [/deepseek.*(r1|v3|chat)/i, 45], [/gpt-5/, 50], [/gpt-4\.1/, 45], [/gpt-4o/, 35], [/kimi-k2/, 40], [/gpt-oss-120b/, 35], [/gpt-oss-20b/, 10],
     [/llama-4-maverick/, 30], [/llama-4-scout/, 15], [/llama-3\.3-70b/, 20], [/qwen3/, 20],
     [/glm-4\.[5-9]/, 35], [/mistral-(large|medium)/, 40], [/mistral-small/, 20], [/magistral-medium/, 30], [/grok/, 30],
   ];
@@ -256,6 +263,17 @@ async function fetchProviderModels(p) {
       const out = m.architecture?.output_modalities || ['text'];
       return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
     }).map(m => mkModel(p, m.id, m.name));
+  }
+  if (p === 'github') {
+    const j = await getJSON(P.catalog, key);
+    return (Array.isArray(j) ? j : j.data || j.models || []).filter(m => {
+      const out = m.supported_output_modalities || ['text'];
+      return out.includes('text') && !/embed/i.test(m.id) && !(m.tags || []).includes('embeddings');
+    }).map(m => {
+      const mm = mkModel(p, m.id, m.name);
+      if (m.rate_limit_tier === 'custom') mm.score -= 25; // very low daily limits
+      return mm;
+    });
   }
   if (p === 'google') {
     const j = await getJSON(P.base + '/models?pageSize=1000', key, true);
@@ -482,7 +500,7 @@ function classify(e) {
     network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
   };
   // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
-  const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0/i.test(msg));
+  const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0|86400/i.test(msg));
   return { type, daily, label: labels[type], detail: msg.slice(0, 400) };
 }
 
