@@ -23,8 +23,8 @@ const PROVIDERS = {
     name: 'Cerebras', short: 'Cerebras',
     base: 'https://api.cerebras.ai/v1',
     keyUrl: 'https://cloud.cerebras.ai',
-    how: 'Sign up → API Keys → create a key. Free tier, no card.',
-    gives: 'Llama, Qwen, OpenAI GPT-OSS, GLM and more — extremely fast',
+    how: 'Cerebras API access now needs a paid plan, so leave this empty to stay free.',
+    gives: 'Llama, Qwen, GPT-OSS, GLM (PAID ONLY, optional)',
   },
   openrouter: {
     name: 'OpenRouter', short: 'OpenRouter',
