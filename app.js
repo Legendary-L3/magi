@@ -1235,11 +1235,11 @@ document.addEventListener('click', async e => {
         toast(`${PROVIDERS[p].short} works ✓ ${best.name} replied (${models.length} free models)`, 4000);
       } catch (er) {
         const f = classify(er); if (f.type !== 'auth' && f.type !== 'noplan') bench(ref(best), f);
-        toast(`${PROVIDERS[p].short}: list OK, but ${best.name} ${f.label}: ${f.detail.slice(0, 160)}`, 8000);
+        toast(`${PROVIDERS[p].short}: model list OK, but ${best.name} ${f.label}: ${f.type === 'network' ? explainFetchError(er) : f.detail.slice(0, 160)}${er.status ? ` (code ${er.status})` : ''}`, 10000);
       }
     } catch (er) {
       S.catalog.providers[p] = { ok: false, at: Date.now(), error: er.message, models: [] }; saveCatalog();
-      toast(`${PROVIDERS[p].short}: ${er.message}`, 5000);
+      toast(`${PROVIDERS[p].short} test failed: ${explainFetchError(er)}${er.status ? ` (code ${er.status})` : ''}`, 10000);
     }
     return render();
   }
@@ -1301,7 +1301,7 @@ document.addEventListener('change', async e => {
         toast(`${PROVIDERS[p].short} works: ${models.length} free models`);
       } catch (er) {
         S.catalog.providers[p] = { ok: false, at: Date.now(), error: er.message, models: [] };
-        toast(`${PROVIDERS[p].short}: ${er.message}`, 5000);
+        toast(`${PROVIDERS[p].short} test failed: ${explainFetchError(er)}${er.status ? ` (code ${er.status})` : ''}`, 10000);
       }
       saveCatalog();
     }
