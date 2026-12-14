@@ -20,13 +20,14 @@ MAGI uses only free tiers. Add your own free API keys in **Settings**; two or mo
 |---|---|---|
 | Google AI Studio | Gemini, Gemma | https://aistudio.google.com/apikey |
 | Groq | Llama, OpenAI GPT-OSS, Qwen | https://console.groq.com/keys |
+| Cerebras | Llama, Qwen, GPT-OSS, GLM (very fast) | https://cloud.cerebras.ai |
 | OpenRouter | DeepSeek, Qwen, GLM, Llama… ($0 models only) | https://openrouter.ai/keys |
 | Mistral (optional, **paid only**) | Mistral models. Its API now needs a paid plan; free Mistral models often appear via OpenRouter | https://console.mistral.ai/api-keys |
 
 Before each debate, MAGI re-checks which models are still free (if the list is over an hour old). A model that is no longer free is swapped for another, preferring a different company.
 
 ## Add your own AI
-Want an AI that isn't on the list? **Settings → Your own AIs → Add custom AI.** Any service with an OpenAI-compatible API works: enter its address (base URL), key and model names, or tap **Load this service's model list** to pick from it. Quick-fill buttons are included for Cerebras, SambaNova, Hugging Face and GitHub Models, which all have free tiers. Custom AIs show up in every seat and in Auto. MAGI can't tell whether a custom AI is free, so check its pricing yourself.
+Want an AI that isn't on the list? **Settings → Your own AIs → Add custom AI.** Any service with an OpenAI-compatible API works: enter its address (base URL), key and model names, or tap **Load this service's model list** to pick from it. Quick-fill buttons are included for SambaNova, Hugging Face and GitHub Models, which all have free tiers. Custom AIs show up in every seat and in Auto. MAGI can't tell whether a custom AI is free, so check its pricing yourself.
 
 Note: a few services block apps that run in a browser. If **Test** says it couldn't connect, that service can't be used from MAGI.
 

@@ -19,6 +19,13 @@ const PROVIDERS = {
     how: 'Sign up → API Keys → "Create API Key". Free tier, no card.',
     gives: 'Llama, OpenAI GPT-OSS, Qwen and more — very fast',
   },
+  cerebras: {
+    name: 'Cerebras', short: 'Cerebras',
+    base: 'https://api.cerebras.ai/v1',
+    keyUrl: 'https://cloud.cerebras.ai',
+    how: 'Sign up → API Keys → create a key. Free tier, no card.',
+    gives: 'Llama, Qwen, OpenAI GPT-OSS, GLM and more — extremely fast',
+  },
   openrouter: {
     name: 'OpenRouter', short: 'OpenRouter',
     base: 'https://openrouter.ai/api/v1',
@@ -39,14 +46,13 @@ const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
 const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
-  keys: { google: '', groq: '', openrouter: '', mistral: '' },
+  keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
 const CUSTOM_PRESETS = [
-  { name: 'Cerebras', base: 'https://api.cerebras.ai/v1', keyUrl: 'https://cloud.cerebras.ai' },
   { name: 'SambaNova', base: 'https://api.sambanova.ai/v1', keyUrl: 'https://cloud.sambanova.ai' },
   { name: 'Hugging Face', base: 'https://router.huggingface.co/v1', keyUrl: 'https://huggingface.co/settings/tokens' },
   { name: 'GitHub Models', base: 'https://models.github.ai/inference', keyUrl: 'https://github.com/settings/tokens' },
@@ -262,6 +268,9 @@ async function fetchProviderModels(p) {
   }
   const j = await getJSON(P.base + '/models', key);
   let list = j.data || [];
+  if (p === 'cerebras') {
+    return list.filter(m => !/(embed|whisper|tts|guard)/i.test(m.id)).map(m => mkModel(p, m.id));
+  }
   if (p === 'groq') {
     return list.filter(m => m.active !== false && !/(whisper|tts|guard|playai|orpheus|compound|allam|prompt|safeguard)/i.test(m.id))
       .map(m => mkModel(p, m.id));
