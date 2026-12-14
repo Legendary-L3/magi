@@ -7,7 +7,7 @@
 const PROVIDERS = {
   google: {
     name: 'Google AI Studio', short: 'Google',
-    base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    base: 'https://generativelanguage.googleapis.com/v1beta',
     keyUrl: 'https://aistudio.google.com/apikey',
     how: 'Sign in with a Google account → "Create API key". Free tier, no card.',
     gives: 'Gemini & Gemma models',
@@ -176,7 +176,7 @@ function scoreOf(id) {
   const m = s.match(/(\d+(?:\.\d+)?)b(?![a-z])/);
   if (m) { const b = parseFloat(m[1]); sc += b >= 100 ? 30 : b >= 60 ? 20 : b >= 25 ? 8 : b >= 10 ? 0 : -25; }
   const bonus = [
-    [/gemini-[\d.]+-flash(?!-lite)/, 45], [/gemini.*flash-lite/, 20], [/gemini-[\d.]+-pro/, 40],
+    [/gemini-[\d.]+-flash(?!-lite)/, 45], [/gemini-flash-latest/, 50], [/gemini.*flash-lite/, 20], [/gemini-[\d.]+-pro/, 40],
     [/deepseek.*(r1|v3|chat)/, 45], [/kimi-k2/, 40], [/gpt-oss-120b/, 35], [/gpt-oss-20b/, 10],
     [/llama-4-maverick/, 30], [/llama-4-scout/, 15], [/llama-3\.3-70b/, 20], [/qwen3/, 20],
     [/glm-4\.[5-9]/, 35], [/mistral-(large|medium)/, 40], [/mistral-small/, 20], [/magistral-medium/, 30], [/grok/, 30],
@@ -226,8 +226,9 @@ function apiError(status, j, fallback) {
   if (raw && !msg.includes(raw)) msg += ' — ' + raw;
   const e = new Error(String(msg)); e.status = status; return e;
 }
-async function getJSON(url, key) {
-  const r = await fetch(url, { headers: key ? { Authorization: 'Bearer ' + key } : {} });
+async function getJSON(url, key, google = false) {
+  const headers = !key ? {} : google ? { 'x-goog-api-key': key } : { Authorization: 'Bearer ' + key };
+  const r = await fetch(url, { headers });
   if (!r.ok) {
     let j = null; try { j = await r.json(); } catch {}
     throw apiError(r.status, j, `${r.status} ${r.statusText}`);
@@ -250,19 +251,23 @@ async function fetchProviderModels(p) {
       return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
     }).map(m => mkModel(p, m.id, m.name));
   }
+  if (p === 'google') {
+    const j = await getJSON(P.base + '/models?pageSize=1000', key, true);
+    return (j.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => ({ id: String(m.name).replace(/^models\//, ''), name: m.displayName }))
+      .filter(m => /^(gemini-[\d.]+-flash|gemini-flash(-lite)?-latest$|gemma-3)/.test(m.id) &&
+        !/(image|tts|audio|live|embed|native|computer|robotics|thinking|3n|-1b|-4b|-\d{3}$)/.test(m.id))
+      .map(m => mkModel(p, m.id, m.name));
+  }
   const j = await getJSON(P.base + '/models', key);
   let list = j.data || [];
-  if (p === 'google') {
-    return list.map(m => String(m.id).replace(/^models\//, ''))
-      .filter(id => /^(gemini-[\d.]+-flash|gemma-3)/.test(id) && !/(image|tts|audio|live|embed|native|computer|robotics|thinking|3n|-1b|-4b)/.test(id))
-      .map(id => mkModel(p, id));
-  }
   if (p === 'groq') {
     return list.filter(m => m.active !== false && !/(whisper|tts|guard|playai|orpheus|compound|allam|prompt|safeguard)/i.test(m.id))
       .map(m => mkModel(p, m.id));
   }
   if (p === 'mistral') {
-    list = list.filter(m => m.capabilities?.completion_chat !== false && !/(embed|ocr|moderation|saba|voxtral|transcri)/i.test(m.id));
+    list = list.filter(m => m.capabilities?.completion_chat !== false && !/(embed|ocr|moderation|saba|voxtral|transcri|fim|codestral|devstral|pixtral)/i.test(m.id));
     const latest = list.filter(m => /-latest$/.test(m.id));
     const use = latest.length ? latest : list;
     const seen = new Set();
@@ -293,12 +298,23 @@ function refreshCatalog() {
 const catalogStale = () => Date.now() - (S.catalog.fetchedAt || 0) > CATALOG_MAX_AGE ||
   Object.keys(PROVIDERS).some(p => S.settings.keys[p] && !S.catalog.providers[p]);
 
-function availableModels() {
+function allModels() {
   const out = [];
   for (const p of Object.keys(PROVIDERS)) if (S.settings.keys[p]) out.push(...(S.catalog.providers[p]?.models || []));
   out.push(...customModels());
   return out;
 }
+// Models that recently failed are benched for a while so Auto doesn't keep picking them.
+const BENCH = { notfree: 7 * 864e5, unavailable: 7 * 864e5, limit: 12 * 36e5, error: 36e5, empty: 36e5, timeout: 18e5, network: 9e5 };
+const benched = r => { const b = S.catalog.bad?.[r]; return b && b.until > Date.now() ? b : null; };
+function bench(r, f) {
+  if (!BENCH[f.type]) return;
+  S.catalog.bad = S.catalog.bad || {};
+  const ms = f.type === 'limit' && !f.daily ? 10 * 6e4 : BENCH[f.type];
+  S.catalog.bad[r] = { until: Date.now() + ms, why: f.label, detail: f.detail };
+  saveCatalog();
+}
+const availableModels = () => allModels().filter(m => !benched(ref(m)));
 const findModel = r => availableModels().find(m => ref(m) === r) || null;
 
 /** Rank models: avoid makers already seated, spread load across providers, then best score. */
@@ -335,6 +351,58 @@ function planTable() {
 }
 
 // ---------------------------------------------------------------- AI calls
+// Mistral's free plan allows about 1 request per second, so space its calls out.
+const PACE = { mistral: 1500 };
+const gates = {};
+function paced(p) {
+  if (!PACE[p]) return Promise.resolve();
+  const prev = gates[p] || Promise.resolve();
+  const next = prev.then(() => new Promise(r => setTimeout(r, PACE[p])));
+  gates[p] = next;
+  return prev; // go now if nothing is ahead; the next caller waits PACE ms
+}
+
+// Gemini's own API (more reliable than its OpenAI-compatible endpoint).
+async function googleStream(target, messages, onDelta, signal, bump, key) {
+  const P = PROVIDERS.google;
+  const sys = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+  let contents = messages.filter(m => m.role !== 'system')
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+  const body = { contents, generationConfig: { temperature: 0.7 } };
+  if (sys && /gemma/i.test(target.id)) contents[0].parts[0].text = sys + '\n\n' + contents[0].parts[0].text; // Gemma has no system role
+  else if (sys) body.systemInstruction = { parts: [{ text: sys }] };
+  const res = await fetch(`${P.base}/models/${encodeURIComponent(target.id)}:streamGenerateContent?alt=sse`, {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let j = null; try { j = await res.json(); } catch {}
+    throw apiError(res.status, j, `${res.status} ${res.statusText}`);
+  }
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '', full = '', blocked = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bump();
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      let j; try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
+      if (Array.isArray(j)) j = j[0];
+      if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
+      if (j.promptFeedback?.blockReason) blocked = 'Google blocked this prompt (' + j.promptFeedback.blockReason + ')';
+      for (const part of j.candidates?.[0]?.content?.parts || []) {
+        if (part.thought || !part.text) continue;
+        full += part.text; onDelta(part.text);
+      }
+    }
+  }
+  if (!full && blocked) throw new Error(blocked);
+  return full;
+}
+
 function chat(target, messages, onDelta, runSignal) {
   const P = prov(target.provider);
   const key = keyOf(target.provider);
@@ -345,7 +413,9 @@ function chat(target, messages, onDelta, runSignal) {
   const bump = () => { clearTimeout(idle); idle = setTimeout(() => { timedOut = true; ctrl.abort(); }, 120000); };
   return (async () => {
     if (!key && !P.custom) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
+    await paced(target.provider);
     bump();
+    if (target.provider === 'google') return googleStream(target, messages, onDelta, ctrl.signal, bump, key);
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
     if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
@@ -390,15 +460,18 @@ function classify(e) {
   let type = 'error';
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
+  else if (/limit:\s*0\b|free.?tier.*not|not available.*free|no longer available to new users/i.test(msg)) type = 'notfree';
   else if (st === 429 || st === 402 || st === 413 || /rate.?limit|quota|exhaust|too many requests|limit exceeded|insufficient credits/i.test(msg)) type = 'limit';
   else if (st === 401 || st === 403) type = 'auth';
   else if (st === 404 || (st === 400 && /model/i.test(msg) && /(not|invalid|unknown|exist|support|decommission|deprecat)/i.test(msg))) type = 'unavailable';
   else if (e instanceof TypeError || /network|load failed|failed to fetch/i.test(msg)) type = 'network';
   const labels = {
-    limit: 'hit its usage limit', unavailable: 'is no longer available', auth: 'was refused (API key problem)',
+    limit: 'hit its usage limit', notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
     network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
   };
-  return { type, label: labels[type], detail: msg.slice(0, 400) };
+  // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
+  const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0/i.test(msg));
+  return { type, daily, label: labels[type], detail: msg.slice(0, 400) };
 }
 
 // ---------------------------------------------------------------- prompts
@@ -472,6 +545,7 @@ function applyModel(target, m) {
 }
 function candidatesFor(rec, target) {
   const exclude = new Set(rec.failedRefs);
+  const badProv = new Set(Object.entries(rec.providerFails || {}).filter(([, n]) => n >= 2).map(([p]) => p));
   const makers = new Set(), providers = {};
   for (const s of rec.seats) {
     if (s.status !== 'active' || s === target) continue;
@@ -479,7 +553,13 @@ function candidatesFor(rec, target) {
   }
   if (target.idx !== 'M' && rec.moderator) exclude.add(rec.moderator.ref);
   exclude.add(target.ref);
-  return rankModels({ exclude, makers, providers });
+  const list = rankModels({ exclude, makers, providers }).filter(m => !badProv.has(m.provider));
+  // Last resort: let the moderator's model also take a seat.
+  if (!list.length && target.idx !== 'M' && rec.moderator && !rec.failedRefs.includes(rec.moderator.ref)) {
+    const mod = findModel(rec.moderator.ref);
+    if (mod && !badProv.has(mod.provider)) list.push(mod);
+  }
+  return list;
 }
 
 async function startDebate() {
@@ -564,7 +644,7 @@ async function runSummary(rec) {
 
 /** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
 async function runTurn(rec, target, turn, buildMsgs, n) {
-  let autoTries = 0, quietRetries = 0;
+  let autoTries = 0, quietRetries = 0, rateRetries = 0;
   const where = n ? `Round ${n}` : 'the summary';
   for (;;) {
     if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
@@ -581,9 +661,20 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
     } catch (err) {
       if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
       const f = classify(err);
+      rec.providerFails = rec.providerFails || {};
+      // Usage limits at OpenRouter and Mistral apply to the whole account, so one limit rules out the provider.
+      const accountWide = f.type === 'limit' && f.daily && (target.provider === 'openrouter' || target.provider === 'mistral');
+      rec.providerFails[target.provider] = (rec.providerFails[target.provider] || 0) + (accountWide || ['auth', 'network'].includes(f.type) ? 2 : 1);
       // iPhone pauses web apps in the background, which kills open requests. Quietly retry those.
       if ((f.type === 'network' || f.type === 'timeout') && S.lastHidden >= started && quietRetries < 2) {
         quietRetries++; await waitVisible(); continue;
+      }
+      // A short rate limit (too many requests per second/minute): wait a moment and try the same model again.
+      if (f.type === 'limit' && !f.daily && rateRetries < 2) {
+        rateRetries++;
+        turn.text = ''; turn.status = 'streaming'; patch(rec, turn);
+        await new Promise(r => setTimeout(r, 4000 * rateRetries));
+        continue;
       }
       turn.status = 'waiting'; refresh(rec);
       let d;
@@ -594,8 +685,10 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
         d = await askUser(rec, target, where, f);
       }
       if (d.action === 'stop' || !S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
-      if (d.action === 'retry') { turn.notes.push(`${target.name} ${f.label}. Trying again.`); continue; }
+      if (d.action === 'retry') { turn.notes.push(`${target.name} ${f.label}. Trying again.`); (turn.errors = turn.errors || []).push(`${target.name}: ${f.detail}`); continue; }
       rec.failedRefs.push(target.ref);
+      if (f.type !== 'auth') bench(target.ref, f);
+      (turn.errors = turn.errors || []).push(`${target.name}: ${f.detail}`);
       if (d.action === 'replace') {
         const old = target.name;
         applyModel(target, d.model);
@@ -812,10 +905,15 @@ function bodyHTML(t) {
 function statusHTML(t) {
   return { streaming: '<span class="pulse"></span>', waiting: '⏸ needs you', dropped: 'left', stopped: 'stopped', done: '' }[t.status] || '';
 }
+function errorsHTML(t) {
+  if (!t.errors?.length) return '';
+  return `<details class="errs"><summary>Error details (${t.errors.length})</summary>${t.errors.map(e => `<div>${esc(e)}</div>`).join('')}</details>`;
+}
 function turnHTML(t) {
   return `<article class="turn ${t.status}" data-turn="${t.id}" style="--c:${t.color}">
     <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(prov(t.provider).short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
     ${t.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+    ${errorsHTML(t)}
     <div class="body">${bodyHTML(t)}</div></article>`;
 }
 function debateHTML(rec) {
@@ -829,6 +927,7 @@ function debateHTML(rec) {
   if (s) {
     h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      ${errorsHTML(s)}
       <div class="body">${bodyHTML(s)}</div></section>`;
   }
   const actions = [];
@@ -861,6 +960,14 @@ function historyHTML() {
   return h;
 }
 
+function benchHTML() {
+  const list = Object.entries(S.catalog.bad || {}).filter(([, b]) => b.until > Date.now());
+  if (!list.length) return '';
+  return `<div class="card warn" style="margin-top:12px"><b>Taking a break (${list.length})</b>
+    <p class="small muted" style="margin:4px 0">These models failed recently, so Auto skips them until the time shown.</p>
+    <ul class="mlist">${list.map(([r, b]) => `<li><b>${esc(refName(r))}</b> (${esc(prov(r.split('|')[0]).short)}): ${esc(b.why)}, until ${fmtDate(b.until)}<br><span style="overflow-wrap:anywhere">${esc(String(b.detail || '').slice(0, 160))}</span></li>`).join('')}</ul>
+    <button class="btn sm" data-act="unbench" style="margin-top:8px">Give them another chance</button></div>`;
+}
 function settingsHTML() {
   const st = S.settings;
   let h = `<h1>Settings</h1><h2>Free API keys</h2>
@@ -880,6 +987,7 @@ function settingsHTML() {
   }
   const at = S.catalog.fetchedAt ? fmtDate(S.catalog.fetchedAt) : 'never';
   h += `<div class="row"><button class="btn" data-act="refreshModels">↻ Re-check free models</button><span class="small muted">Last checked: ${at}</span></div>
+    ${benchHTML()}
     <p class="small muted">MAGI also re-checks automatically before a debate if the list is over an hour old, and swaps out models that are no longer free.</p>
     <h2>Your own AIs</h2>
     <p class="small muted">Add any AI that isn't on the list above. It needs an OpenAI-compatible API (most services have one): its address, a key, and the model names you want.</p>
@@ -1089,7 +1197,16 @@ document.addEventListener('click', async e => {
     try {
       const models = await fetchProviderModels(p);
       S.catalog.providers[p] = { ok: true, at: Date.now(), models }; saveCatalog();
-      toast(`${PROVIDERS[p].short} works: ${models.length} free models`);
+      const best = availableModels().filter(m => m.provider === p).sort((a, b) => b.score - a.score)[0];
+      if (!best) throw new Error('No usable free models right now');
+      test.textContent = `Asking ${best.name}…`;
+      try {
+        await chat(best, [{ role: 'user', content: 'Reply with just the word OK.' }], () => {}, null);
+        toast(`${PROVIDERS[p].short} works ✓ ${best.name} replied (${models.length} free models)`, 4000);
+      } catch (er) {
+        const f = classify(er); bench(ref(best), f);
+        toast(`${PROVIDERS[p].short}: list OK, but ${best.name} ${f.label}: ${f.detail.slice(0, 160)}`, 8000);
+      }
     } catch (er) {
       S.catalog.providers[p] = { ok: false, at: Date.now(), error: er.message, models: [] }; saveCatalog();
       toast(`${PROVIDERS[p].short}: ${er.message}`, 5000);
@@ -1111,6 +1228,7 @@ document.addEventListener('click', async e => {
   const act = t.closest('[data-act]')?.dataset.act;
   if (!act) return;
   if (act === 'addCustom') return customForm(null);
+  if (act === 'unbench') { S.catalog.bad = {}; saveCatalog(); toast('All models are available to Auto again'); return render(); }
   if (act === 'start') return startDebate();
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
