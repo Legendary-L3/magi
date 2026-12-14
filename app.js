@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.15';
+const APP_VERSION = '1.16';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -49,7 +49,7 @@ const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
   keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
-  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false,
+  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
@@ -352,14 +352,19 @@ function planTable() {
   seats.forEach((m, i) => {
     if (m) return;
     const pick = rankModels({ exclude, makers, providers: prov })[0];
-    if (pick) { seats[i] = pick; take(pick); }
+    if (!pick) return;
+    if (S.settings.diverse && makers.has(pick.maker) && seats.filter(Boolean).length >= 2) {
+      notices.push(`Seat ${i + 1} left empty: no free model from a different company is available, and "One seat per company" is on.`);
+      return;
+    }
+    seats[i] = pick; take(pick);
   });
   let moderator = null;
   if (S.settings.moderator !== 'auto') {
     moderator = findModel(S.settings.moderator);
     if (!moderator) notices.push(`Moderator: ${refName(S.settings.moderator)} is no longer available, so another was picked automatically.`);
   }
-  if (!moderator) moderator = rankModels({ exclude })[0] || rankModels()[0] || null;
+  if (!moderator) moderator = rankModels({ exclude, makers })[0] || rankModels()[0] || null;
   return { seats, moderator, notices };
 }
 
@@ -569,10 +574,12 @@ function buildContext(parent) {
 }
 function moderatorMessages(rec, compact = false) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
+  const crowd = crowding(rec);
+  const sameCo = crowd.length ? `\n\nIMPORTANT: by the end, several seats were models from the same company (${crowd.join(', ')}). Agreement among same-company models is weak evidence (they share training and blind spots). Say this plainly in the Verdict and lower your Confidence accordingly.` : '';
   const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${devil}${fc}\n\n` +
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -605,11 +612,20 @@ function candidatesFor(rec, target) {
   exclude.add(target.ref);
   const list = rankModels({ exclude, makers, providers }).filter(m => !badProv.has(m.provider));
   // Last resort: let the moderator's model also take a seat.
-  if (!list.length && target.idx !== 'M' && rec.moderator && !rec.failedRefs.includes(rec.moderator.ref)) {
+  if (target.idx !== 'M' && rec.moderator && !rec.failedRefs.includes(rec.moderator.ref) && !list.some(m => !makers.has(m.maker))) {
     const mod = findModel(rec.moderator.ref);
-    if (mod && !badProv.has(mod.provider)) list.push(mod);
+    if (mod && !badProv.has(mod.provider) && !makers.has(mod.maker)) list.unshift(mod);
   }
+  // For seats: which company already sits at the table (same-company replacements weaken the debate)
+  if (target.idx !== 'M') for (const m of list) m.dupOf = makers.has(m.maker) ? rec.seats.find(x => x.status === 'active' && x !== target && x.maker === m.maker)?.label : null;
   return list;
+}
+const diverseOnly = (rec, list) => rec.diverse === false ? list : list.filter(m => !m.dupOf);
+/** Companies holding more than one seat right now, e.g. ["Google ×3"]. */
+function crowding(rec) {
+  const n = {};
+  for (const s of rec.seats) if (s.status === 'active') n[s.maker] = (n[s.maker] || 0) + 1;
+  return Object.entries(n).filter(([, c]) => c > 1).map(([m, c]) => `${m} ×${c}`);
 }
 
 async function startDebate() {
@@ -630,7 +646,7 @@ async function startDebate() {
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
     rounds: S.settings.rounds, words: LENGTHS[S.settings.length] || 250,
-    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck,
+    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse,
     seats: picked, devilIdx: picked[picked.length - 1].idx,
     moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -673,7 +689,7 @@ async function startFollowUp(parent) {
     id: uid(), createdAt: Date.now(), question: q,
     parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
     rounds: parent.rounds, words: parent.words || LENGTHS[S.settings.length] || 250,
-    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck,
+    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse,
     seats, devilIdx: seats[seats.length - 1].idx,
     moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -850,7 +866,7 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
       turn.status = 'waiting'; refresh(rec);
       let d;
       if (rec.autoReplace) {
-        const cand = autoTries++ < 4 ? candidatesFor(rec, target)[0] : null;
+        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target)))[0] : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
       } else {
         d = await askUser(rec, target, where, f);
@@ -871,7 +887,7 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
       }
       const msg = target.idx === 'M'
         ? `${target.name} ${f.label}. Summary skipped${d.auto ? ' (no free replacement available)' : ''}.`
-        : `${target.name} ${f.label}. Left the debate${d.auto ? ' (no free replacement available)' : ''}; the remaining models continue.`;
+        : `${target.name} ${f.label}. Left the debate${d.auto ? (rec.diverse !== false && candidatesFor(rec, target).length ? ' (the only free replacements were from companies already at the table)' : ' (no free replacement available)') : ''}; the remaining models continue.`;
       turn.notes.push(msg);
       rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
       target.status = 'dropped'; turn.status = 'dropped';
@@ -924,17 +940,20 @@ function askUser(rec, target, where, f) {
 function showFailureModal(rec, target, where, f) {
   return new Promise(resolve => {
     const isMod = target.idx === 'M';
-    const cands = candidatesFor(rec, target);
+    const all = candidatesFor(rec, target);
+    const cands = [...all.filter(m => !m.dupOf), ...all.filter(m => m.dupOf)];
     const left = rec.seats.filter(s => s.status === 'active' && s !== target).length;
     document.title = '⚠ MAGI needs you';
     try { navigator.vibrate?.(200); } catch {}
-    const opts = cands.map((m, i) => `<option value="${i}">${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${i === 0 ? ' (suggested)' : ''}</option>`).join('');
+    const opts = cands.map((m, i) => `<option value="${i}">${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${m.dupOf ? ` same company as ${esc(m.dupOf)}` : i === 0 ? ' (suggested)' : ''}</option>`).join('');
+    const noDiverse = cands.length && cands.every(m => m.dupOf);
     const el = $('#modal');
     el.innerHTML = `<div class="sheet">
       <h3>⚠️ ${esc(target.label)} needs a decision</h3>
       <p><b style="color:${target.color}">${esc(target.name)}</b> (${esc(prov(target.provider).short)}) ${esc(f.label)} during ${esc(where)}.</p>
       <div class="detail">${esc(f.detail)}</div>
       ${cands.length ? `
+        ${noDiverse ? `<p class="notice" style="margin:0 0 8px">⚠ Every free replacement is from a company already at the table. Bringing one in makes the debate less independent; continuing without it is usually better.</p>` : ''}
         <label class="small muted">Bring in a replacement. It reads the debate so far before it speaks.</label>
         <select id="mRepl" style="margin:6px 0 10px">${opts}</select>
         <button class="btn primary block" data-m="replace">Bring in replacement</button>`
@@ -1061,6 +1080,7 @@ function setupHTML() {
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
+      ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
@@ -1098,6 +1118,8 @@ function debateHTML(rec) {
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  const crowd = crowding(rec);
+  if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less, so treat this verdict with caution.</div>`;
   const s = rec.summary;
   if (s) {
     h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
@@ -1188,6 +1210,7 @@ function settingsHTML() {
       <div class="row"><button class="btn sm" data-ctest="${c.id}">Test</button><button class="btn sm" data-cedit="${c.id}">Edit</button><button class="btn sm danger" data-cdel="${c.id}">Remove</button></div></div>`).join('')}
     <button class="btn block" data-act="addCustom">+ Add custom AI</button>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
+      ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}</div>
     <h2>Your data</h2><div class="card stack">
