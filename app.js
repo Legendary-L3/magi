@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.14';
+const APP_VERSION = '1.15';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -477,7 +477,8 @@ function classify(e) {
   let type = 'error';
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
-  else if (/subscription|activate|no active plan|payment required|billing/i.test(msg) && st !== 429) type = 'noplan';
+  else if (st === 413 || /request too large|tokens per minute|\bTPM\b|context.?length|maximum context|too many tokens|reduce the length/i.test(msg)) type = 'toolarge';
+  else if (st !== 429 && (/subscription|not activated|no active plan/i.test(msg) || ([401, 402, 403].includes(st) && /activate|payment required/i.test(msg)))) type = 'noplan';
   else if (st === 503 || st === 529 || /high demand|overloaded|try again later|temporarily unavailable|capacity/i.test(msg)) type = 'busy';
   else if (/limit:\s*0\b|free.?tier.*not|not available.*free|no longer available to new users/i.test(msg)) type = 'notfree';
   else if (st === 429 || st === 402 || st === 413 || /rate.?limit|quota|exhaust|too many requests|limit exceeded|insufficient credits/i.test(msg)) type = 'limit';
@@ -485,7 +486,7 @@ function classify(e) {
   else if (st === 404 || (st === 400 && /model/i.test(msg) && /(not|invalid|unknown|exist|support|decommission|deprecat)/i.test(msg))) type = 'unavailable';
   else if (e instanceof TypeError || /network|load failed|failed to fetch/i.test(msg)) type = 'network';
   const labels = {
-    limit: 'hit its usage limit', busy: 'is overloaded right now (busy servers)',
+    limit: 'hit its usage limit', toolarge: 'got a request too big for its free limit', busy: 'is overloaded right now (busy servers)',
     noplan: "was refused: this account isn't activated for API use yet", notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
     network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
   };
@@ -495,13 +496,24 @@ function classify(e) {
 }
 
 // ---------------------------------------------------------------- prompts
-function transcript(rec, beforeRound) {
+// Short version of a turn: its "Position change" line plus its closing paragraph.
+function brief(text) {
+  const paras = text.trim().split(/\n\s*\n/);
+  const last = paras[paras.length - 1].slice(0, 500);
+  const pc = (text.match(/position change:[^\n]*/i) || [''])[0].slice(0, 200);
+  return (pc && !last.includes(pc) ? pc + '\n' : '') + last;
+}
+/** Debate so far. Older rounds are shortened to keep requests small (free tiers cap request size);
+ *  compact = true shortens every round (used after a "request too large" error). */
+function transcript(rec, beforeRound, compact = false) {
   let out = '';
+  const lastFull = beforeRound === Infinity ? Infinity : beforeRound - 1;
   for (const r of rec.feed) {
     if (r.n >= beforeRound) break;
-    out += `### Round ${r.n}: ${r.title}\n\n`;
+    const short = compact || (beforeRound !== Infinity && r.n < lastFull);
+    out += `### Round ${r.n}: ${r.title}${short ? ' (shortened: each seat\'s key points)' : ''}\n\n`;
     for (const t of r.turns) {
-      if (t.status === 'done' && t.text) out += `**${t.label} — ${t.modelName}:**\n${t.text}\n\n`;
+      if (t.status === 'done' && t.text) out += `**${t.label} — ${t.modelName}:**\n${short ? brief(t.text) : t.text}\n\n`;
       for (const n of t.notes) out += `_(${t.label}: ${n})_\n\n`;
     }
   }
@@ -555,12 +567,12 @@ function buildContext(parent) {
   if (finals.length) c += `\nEach seat's last statement:\n` + finals.map(t => `- ${t.label} (${t.modelName}): ${cut(t.text, 700)}`).join('\n') + '\n';
   return c.trim();
 }
-function moderatorMessages(rec) {
+function moderatorMessages(rec, compact = false) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
   const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}${fc}\n\n` +
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -691,10 +703,11 @@ async function runDebate(rec) {
       const round = { n, title: n === 1 ? 'Opening statements (blind)' : `Rebuttal ${n - 1}`, turns: [] };
       rec.feed.push(round);
       const prior = transcript(rec, n); // snapshot: everyone in this round sees the same history
+      const priorShort = transcript(rec, n, true);
       const jobs = active.map(seat => {
         const turn = { id: uid(), seatIdx: seat.idx, label: seat.label, color: seat.color, text: '', status: 'streaming', notes: [] };
         round.turns.push(turn);
-        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, prior), n);
+        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, turn.compact ? priorShort : prior), n);
       });
       render();
       await Promise.all(jobs);
@@ -791,7 +804,7 @@ async function runSummary(rec) {
   rec.moderator.status = 'active';
   rec.summary = { id: 'summary', label: 'Moderator', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
   render();
-  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec), 0);
+  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec, rec.summary.compact), 0);
 }
 
 /** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
@@ -821,8 +834,14 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
       if ((f.type === 'network' || f.type === 'timeout') && S.lastHidden >= started && quietRetries < 2) {
         quietRetries++; await waitVisible(); continue;
       }
+      // Request too big for this model's free limit: shorten the transcript and try the same model again.
+      if (f.type === 'toolarge' && !turn.compact) {
+        turn.compact = true;
+        turn.notes.push(`${target.name}'s free limit couldn't fit the full transcript, so it got a shortened one.`);
+        continue;
+      }
       // A short rate limit (too many requests per second/minute): wait a moment and try the same model again.
-      if (((f.type === 'limit' && !f.daily) || f.type === 'busy') && rateRetries < 2) {
+      if (((f.type === 'limit' && !f.daily) || f.type === 'busy' || (f.type === 'toolarge' && err.status === 429)) && rateRetries < 2) {
         rateRetries++;
         turn.text = ''; turn.status = 'streaming'; patch(rec, turn);
         await new Promise(r => setTimeout(r, 4000 * rateRetries));
