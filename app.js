@@ -49,6 +49,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
+const APP_VERSION = '1.11';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1047,7 +1048,7 @@ function settingsHTML() {
       <div class="row"><button class="btn" data-act="export">Export backup</button><button class="btn" data-act="import">Import backup</button></div>
       <button class="btn danger" data-act="wipe">Delete all debates</button>
     </div>
-    <p class="small muted" style="text-align:center">MAGI v1 · free models only · nothing leaves this device except your prompts to the AI providers.</p>`;
+    <p class="small muted" style="text-align:center">MAGI v${APP_VERSION} · free models only · nothing leaves this device except your prompts to the AI providers.</p>`;
   return h;
 }
 
