@@ -11,6 +11,8 @@ Type a question or scenario. Four free AI models from different companies argue 
 2. **Rebuttal rounds:** each model reads the debate so far, then challenges, concedes, or changes position.
 3. **Verdict:** a moderator model summarizes the result.
 
+**Follow-up:** after a debate, tap **↪ Follow-up** to ask the same panel a new question. They see the earlier verdict and their final positions, so the new debate builds on the first. Follow-ups link back to the original and can themselves be followed up.
+
 Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
 
 ## Free models only

@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.12';
+const APP_VERSION = '1.13';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -155,6 +155,7 @@ const S = {
   current: null,     // debate record shown in the Debate tab (null = setup screen)
   run: null,         // { rec, ctrl, stopped } while a debate is running
   draft: '',
+  followDraft: null, // text of a follow-up being typed (null = box closed)
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -515,11 +516,12 @@ function seatMessages(rec, seat, n, prior) {
   const devil = rec.devil && seat.idx === rec.devilIdx && (n >= 2 || rec.rounds === 1);
   if (devil) sys.push(`- SPECIAL ROLE: you are the devil's advocate. Identify the position most participants lean towards and argue against it as strongly and honestly as you can. Say openly that you are playing this role.`);
   let user;
+  const ctx = followCtx(rec);
   if (n === 1) {
-    user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk.`;
+    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk.`;
   } else {
     const last = n === rec.rounds;
-    user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${prior}\n\n` +
+    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${prior}\n\n` +
       `This is rebuttal round ${n - 1} of ${rec.rounds - 1}${last ? ' (the final round)' : ''}. Respond to the others:\n` +
       '1. Where you agree, and why.\n2. Where you disagree: challenge the weakest arguments directly.\n' +
       '3. Start a line with "Position change:" and say whether your position changed and what changed it (or "none").\n' +
@@ -530,11 +532,27 @@ function seatMessages(rec, seat, n, prior) {
   }
   return [{ role: 'system', content: sys.join('\n') }, { role: 'user', content: user }];
 }
+// For follow-ups: what the panel concluded earlier, so the new question builds on it.
+function followCtx(rec) {
+  if (!rec.context) return '';
+  return `This is a FOLLOW-UP question to an earlier debate among this panel. Build on it rather than starting over.\n\n${rec.context}\n\n---\n\nNow the panel debates the follow-up below.\n\n`;
+}
+function buildContext(parent) {
+  const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
+  let c = '';
+  if (parent.context) c += cut(parent.context, 1500) + '\n\n';
+  c += `Earlier question:\n"""\n${parent.question}\n"""\n`;
+  if (parent.summary?.status === 'done' && parent.summary.text) c += `\nThe moderator's verdict on it:\n${cut(parent.summary.text, 2500)}\n`;
+  const last = parent.feed[parent.feed.length - 1];
+  const finals = (last?.turns || []).filter(t => t.status === 'done' && t.text);
+  if (finals.length) c += `\nEach seat's last statement:\n` + finals.map(t => `- ${t.label} (${t.modelName}): ${cut(t.text, 700)}`).join('\n') + '\n';
+  return c.trim();
+}
 function moderatorMessages(rec) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
   const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
-  const user = `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}\n\n` +
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity)}${roster}${devil}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -600,6 +618,50 @@ async function startDebate() {
   S.draft = '';
   S.current = rec;
   await DB.put(rec);
+  runDebate(rec);
+}
+
+async function startFollowUp(parent) {
+  if (S.run) return toast('A debate is already running');
+  const q = (S.followDraft || '').trim();
+  if (!q) return toast('Type your follow-up question first');
+  const btn = $('#followBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking the panel…'; }
+  if (catalogStale()) await refreshCatalog();
+  // Same panel where possible; a seat whose model is no longer available gets a new one.
+  const notices = [], exclude = new Set(), makers = new Set(), prov = {};
+  const seats = [];
+  const keep = parent.seats.map(s => findModel(s.ref));
+  keep.forEach(m => { if (m) { exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1; } });
+  parent.seats.forEach((s, i) => {
+    let m = keep[i];
+    if (!m) {
+      m = rankModels({ exclude, makers, providers: prov })[0];
+      if (!m) return;
+      exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1;
+      notices.push(`${s.label}: ${s.name} isn't available right now, so ${m.name} takes its seat.`);
+    }
+    seats.push(seatFromModel(m, s.idx));
+  });
+  if (seats.length < 2) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Ask the panel'; }
+    return toast('Not enough models are available right now. Try again later.', 4000);
+  }
+  let mod = parent.moderator && findModel(parent.moderator.ref);
+  if (!mod) mod = rankModels({ exclude })[0] || rankModels()[0];
+  const rec = {
+    id: uid(), createdAt: Date.now(), question: q,
+    parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
+    rounds: parent.rounds, words: parent.words || LENGTHS[S.settings.length] || 250,
+    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace,
+    seats, devilIdx: seats[seats.length - 1].idx,
+    moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
+    notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
+  };
+  S.followDraft = null;
+  S.current = rec;
+  await DB.put(rec);
+  window.scrollTo(0, 0);
   runDebate(rec);
 }
 
@@ -840,6 +902,8 @@ function render() {
   else main.innerHTML = S.current ? debateHTML(S.current) : setupHTML();
   const ta = $('#question');
   if (ta) ta.value = S.draft;
+  const fq = $('#followQ');
+  if (fq) fq.value = S.followDraft || '';
 }
 
 function modelOptions(selected, autoLabel) {
@@ -931,6 +995,7 @@ function turnHTML(t) {
 function debateHTML(rec) {
   const running = S.run && S.run.rec === rec;
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · ${rec.rounds} round${rec.rounds > 1 ? 's' : ''}${rec.autoReplace ? ' · auto-replace on' : ''}${rec.devil ? " · devil's advocate" : ''}</div>
+    ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ Follow-up to: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q">${esc(rec.question)}</div>
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
@@ -947,11 +1012,17 @@ function debateHTML(rec) {
     if (!s || s.status !== 'done') {
       if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write summary now</button>`);
     }
-    actions.push(`<button class="btn primary" data-act="newDebate">New debate</button>`);
+    if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn primary" data-act="followUp">↪ Follow-up</button>`);
+    actions.push(`<button class="btn" data-act="newDebate">New debate</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
   }
   if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  if (!running && S.followDraft !== null) {
+    h += `<div class="card" id="followCard"><div class="small muted" style="margin-bottom:6px">Ask the same panel a follow-up. They'll see this debate's verdict and their final positions.</div>
+      <textarea id="followQ" placeholder="e.g. What if I only keep the car for 3 years?"></textarea>
+      <div class="row" style="margin-top:10px"><button class="btn primary grow" id="followBtn" data-act="followStart">Ask the panel</button><button class="btn" data-act="followCancel">Cancel</button></div></div>`;
+  }
   for (const r of rec.feed) {
     h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
@@ -965,7 +1036,8 @@ function historyHTML() {
   if (!S.history.length) return h + `<p class="muted">No debates yet. Your debates are saved on this iPhone only.</p>`;
   for (const d of S.history) {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
-    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${esc(d.question)}${st}</div>
+    const fu = d.parentId ? '<span class="badge">follow-up</span>' : '';
+    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
       <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
   }
   h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
@@ -1199,8 +1271,10 @@ document.addEventListener('click', async e => {
   if (len) { S.settings.length = len.dataset.length; saveSettings(); return render(); }
   const open = t.closest('[data-open]');
   if (open) {
-    const d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
-    if (d) { S.current = d; S.tab = 'debate'; render(); window.scrollTo(0, 0); }
+    let d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
+    if (!d) { await loadHistory(); d = S.history.find(x => x.id === open.dataset.open); }
+    if (!d) return toast('That debate was deleted');
+    if (d) { S.current = d; S.followDraft = null; S.tab = 'debate'; render(); window.scrollTo(0, 0); }
     return;
   }
   const test = t.closest('[data-test]');
@@ -1245,7 +1319,10 @@ document.addEventListener('click', async e => {
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
   if (act === 'viewRun') { S.current = S.run.rec; return render(); }
-  if (act === 'newDebate') { S.current = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'newDebate') { S.current = null; S.followDraft = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'followUp') { S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
+  if (act === 'followCancel') { S.followDraft = null; return render(); }
+  if (act === 'followStart') return startFollowUp(S.current);
   if (act === 'reask') { S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
   if (act === 'summarize') return summarizeNow(S.current);
   if (act === 'share') return shareDebate(S.current);
@@ -1263,6 +1340,7 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('input', e => {
   if (e.target.id === 'question') S.draft = e.target.value;
+  if (e.target.id === 'followQ') S.followDraft = e.target.value;
 });
 document.addEventListener('change', async e => {
   const t = e.target;
