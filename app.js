@@ -41,7 +41,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.17';
+const APP_VERSION = '1.18';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -49,7 +49,7 @@ const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
   keys: { google: '', groq: '', cerebras: '', openrouter: '', mistral: '' },
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
-  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true,
+  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
 // Quick-fill suggestions for "Add custom AI". Any OpenAI-compatible service works.
@@ -158,6 +158,7 @@ const S = {
   draft: '',
   followDraft: null, // text of a follow-up being typed (null = box closed)
   open: new Set(),   // ids of cards the user expanded
+  noThink: new Set(), // models that rejected the 'think less' setting
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -370,6 +371,14 @@ function planTable() {
 }
 
 // ---------------------------------------------------------------- AI calls
+// Compact mode: ask reasoning models to think less. Hidden "thinking" tokens count against free limits.
+function thinkParams(target, opts, body) {
+  if (!opts.lowThinking || S.noThink.has(ref(target))) return body;
+  if (target.provider === 'groq' && /gpt-oss/.test(target.id)) body.reasoning_effort = 'low';
+  else if (target.provider === 'groq' && /qwen3/.test(target.id)) body.reasoning_effort = 'none';
+  else if (target.provider === 'openrouter') body.reasoning = { effort: 'low', exclude: true };
+  return body;
+}
 // Mistral's free plan allows about 1 request per second, so space its calls out.
 const PACE = { mistral: 1500 };
 const gates = {};
@@ -387,7 +396,11 @@ async function googleStream(target, messages, onDelta, signal, bump, key, opts =
   const sys = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
   let contents = messages.filter(m => m.role !== 'system')
     .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
-  const body = { contents, generationConfig: { temperature: 0.7 } };
+  const body = { contents, generationConfig: { temperature: opts.temperature ?? 0.7 } };
+  if (opts.lowThinking && !S.noThink.has(ref(target))) {
+    if (/gemini-2\.5/.test(target.id)) body.generationConfig.thinkingConfig = { thinkingBudget: /pro/.test(target.id) ? 128 : 0 };
+    else if (/gemini/.test(target.id)) body.generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+  }
   if (opts.search) { body.tools = [{ google_search: {} }]; body.generationConfig.temperature = 0.2; }
   if (sys && /gemma/i.test(target.id)) contents[0].parts[0].text = sys + '\n\n' + contents[0].parts[0].text; // Gemma has no system role
   else if (sys) body.systemInstruction = { parts: [{ text: sys }] };
@@ -426,7 +439,17 @@ async function googleStream(target, messages, onDelta, signal, bump, key, opts =
   return full;
 }
 
-function chat(target, messages, onDelta, runSignal, opts = {}) {
+async function chat(target, messages, onDelta, runSignal, opts = {}) {
+  try { return await chatOnce(target, messages, onDelta, runSignal, opts); }
+  catch (e) {
+    if (opts.lowThinking && !S.noThink.has(ref(target)) && e.status === 400 && /think|reason|effort|budget|level|unsupported|not supported|unknown|unrecognized|invalid/i.test(e.message)) {
+      S.noThink.add(ref(target)); // remember: this model doesn't accept the setting
+      return chatOnce(target, messages, onDelta, runSignal, { ...opts, lowThinking: false });
+    }
+    throw e;
+  }
+}
+function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
   const P = prov(target.provider);
   const key = keyOf(target.provider);
   const ctrl = new AbortController();
@@ -444,7 +467,7 @@ function chat(target, messages, onDelta, runSignal, opts = {}) {
     if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
     const res = await fetch(P.base + '/chat/completions', {
       method: 'POST', headers, signal: ctrl.signal,
-      body: JSON.stringify({ model: target.id, messages, stream: true, temperature: opts.search ? 0.2 : 0.7 }),
+      body: JSON.stringify(thinkParams(target, opts, { model: target.id, messages, stream: true, temperature: opts.temperature ?? (opts.search ? 0.2 : 0.7) })),
     });
     if (!res.ok) {
       let j = null; try { j = await res.json(); } catch {}
@@ -504,6 +527,9 @@ function classify(e) {
 // ---------------------------------------------------------------- prompts
 // Short version of a turn: its "Position change" line plus its closing paragraph.
 function brief(text) {
+  const pcLine = (text.match(/position change:[^\n]*/i) || [''])[0].slice(0, 200);
+  const kp = text.match(/key premises:?\**\s*([\s\S]*)$/i);
+  if (kp && kp[1].trim()) return (pcLine ? pcLine + '\n' : '') + 'Key premises: ' + kp[1].trim().slice(0, 450);
   const paras = text.trim().split(/\n\s*\n/);
   const last = paras[paras.length - 1].slice(0, 500);
   const pc = (text.match(/position change:[^\n]*/i) || [''])[0].slice(0, 200);
@@ -519,38 +545,43 @@ function transcript(rec, beforeRound, compact = false) {
     const short = compact || (beforeRound !== Infinity && r.n < lastFull);
     out += `### Round ${r.n}: ${r.title}${short ? ' (shortened: each seat\'s key points)' : ''}\n\n`;
     for (const t of r.turns) {
-      if (t.status === 'done' && t.text) out += `**${t.label} — ${t.modelName}:**\n${short ? brief(t.text) : t.text}\n\n`;
+      if (t.status === 'done' && t.text) out += `**${t.label}:**\n${short ? brief(t.text) : t.text}\n\n`; // no model names: judge arguments, not brands
       for (const n of t.notes) out += `_(${t.label}: ${n})_\n\n`;
     }
   }
   return out.trim();
 }
 function participants(rec) {
-  return rec.seats.filter(s => s.status === 'active').map(s => `${s.label} (${s.name}, made by ${s.maker})`).join('; ');
+  return rec.seats.filter(s => s.status === 'active').map(s => s.label).join(', ');
 }
+const words = rec => rec.compact ? Math.round((rec.words || 250) * 0.6) : rec.words;
 function seatMessages(rec, seat, n, prior) {
   const sys = [
-    `You are ${seat.label} (${seat.name}), one of several AI models from different companies taking part in a structured debate.`,
-    `Current participants: ${participants(rec)}.`,
+    `You are ${seat.label}, one of several AI models from different companies taking part in a structured debate.`,
+    `Participants: ${participants(rec)}. Identities are hidden so that arguments are judged on merit, not on who made them.`,
     'Rules:',
     '- Think independently. Do not agree just to be agreeable; concede a point only when an argument actually convinces you.',
-    '- Be concrete: give reasons, evidence, examples and numbers where you can. Be honest about uncertainty.',
-    `- Keep every reply under ${rec.words} words. Use short paragraphs or bullet points. No preamble, no sign-off.`,
-    '- Refer to other participants by seat (e.g. "Seat 2").',
+    '- Be concrete: give reasons, evidence, examples and numbers where you can. Be honest about uncertainty, and never invent facts, settings or numbers.',
+    `- Keep every reply under ${words(rec)} words. No preamble, no sign-off.`,
+    '- Refer to other participants by seat (e.g. "Seat B").',
+    '- End every reply with a line "Key premises:" followed by 2–3 short bullets: the core claims your position rests on.',
   ];
+  if (rec.compact) sys.push('- COMPACT MODE: write tersely. Bullet points only. No headings, no tables, no restating the question. Every word must carry information.');
   const devil = rec.devil && seat.idx === rec.devilIdx && (n >= 2 || rec.rounds === 1);
   if (devil) sys.push(`- SPECIAL ROLE: you are the devil's advocate. Identify the position most participants lean towards and argue against it as strongly and honestly as you can. Say openly that you are playing this role.`);
   let user;
   const ctx = followCtx(rec);
   if (n === 1) {
-    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk.`;
+    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk. Finish with "Key premises:".`;
   } else {
     const last = n === rec.rounds;
     user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${prior}\n\n` +
       `This is rebuttal round ${n - 1} of ${rec.rounds - 1}${last ? ' (the final round)' : ''}. Respond to the others:\n` +
-      '1. Where you agree, and why.\n2. Where you disagree: challenge the weakest arguments directly.\n' +
-      '3. Start a line with "Position change:" and say whether your position changed and what changed it (or "none").\n' +
-      `4. Your ${last ? 'final' : 'current'} position in one or two sentences.`;
+      '1. Steelman: in one fair sentence, state the STRONGEST argument against your position and which seat made it.\n' +
+      '2. Where you disagree: challenge the weakest arguments directly, with reasons.\n' +
+      '3. Where you agree, briefly.\n' +
+      '4. Start a line with "Position change:" and say whether your position changed and what changed it (or "none").\n' +
+      `5. Your ${last ? 'final' : 'current'} position in one or two sentences, then "Key premises:".`;
     if (seat.joinedRound === n && seat.replacing) {
       user += `\n\nNote: you are joining the debate now, replacing ${seat.replacing}, who had to leave. Their earlier arguments appear under ${seat.label} in the transcript. You are not bound by them: speak for yourself.`;
     }
@@ -570,15 +601,16 @@ function buildContext(parent) {
   if (parent.summary?.status === 'done' && parent.summary.text) c += `\nThe moderator's verdict on it:\n${cut(parent.summary.text, 2500)}\n`;
   const last = parent.feed[parent.feed.length - 1];
   const finals = (last?.turns || []).filter(t => t.status === 'done' && t.text);
-  if (finals.length) c += `\nEach seat's last statement:\n` + finals.map(t => `- ${t.label} (${t.modelName}): ${cut(t.text, 700)}`).join('\n') + '\n';
+  if (finals.length) c += `\nEach seat's last statement:\n` + finals.map(t => `- ${t.label}: ${cut(t.text, 700)}`).join('\n') + '\n';
   return c.trim();
 }
 function moderatorMessages(rec, compact = false) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
   const crowd = crowding(rec);
   const sameCo = crowd.length ? `\n\nIMPORTANT: by the end, several seats were models from the same company (${crowd.join(', ')}). Agreement among same-company models is weak evidence (they share training and blind spots). Say this plainly in the Verdict and lower your Confidence accordingly.` : '';
-  const devil = rec.devil ? `\n\nNote: Seat ${rec.devilIdx + 1} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
-  const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made.';
+  const devilSeat = rec.seats.find(s => s.idx === rec.devilIdx);
+  const devil = rec.devil && devilSeat ? `\n\nNote: ${devilSeat.label} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
+  const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made. Seats are anonymous (Seat A–D): refer to them by seat. Judge arguments on evidence and reasoning, not on how confident or long they are.';
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
   const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
@@ -587,14 +619,14 @@ function moderatorMessages(rec, compact = false) {
     '## Where they disagree\n(bullets, naming which seats hold which view)\n' +
     '## Strongest arguments\n(the strongest argument on each side and which seat made it)\n' +
     '## Who changed their mind\n(which seat changed position, from what to what, and why; or "No one changed position.")\n' +
-    '## Confidence\n(High / Medium / Low, with one sentence explaining why)' +
+    '## Confidence\n(High / Medium / Low, with one sentence explaining why. Rules: High ONLY if seats from different companies converged AND the key facts are verified. If a major disagreement is still open, or the fact-check found errors that matter, it must be Medium or Low.)' +
     (rec.rosterLog.length ? '\n## Roster notes\n(one or two lines on which models were replaced or left, and whether that affects the result)' : '');
   return [{ role: 'system', content: sys }, { role: 'user', content: user }];
 }
 
 // ---------------------------------------------------------------- debate engine
 const seatFromModel = (m, i) => ({
-  idx: i, label: `Seat ${i + 1}`, color: SEAT_COLORS[i],
+  idx: i, label: `Seat ${'ABCD'[i]}`, color: SEAT_COLORS[i],
   ref: ref(m), provider: m.provider, id: m.id, name: m.name, maker: m.maker,
   status: 'active', joinedRound: 1, replacing: null,
 });
@@ -647,7 +679,7 @@ async function startDebate() {
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
     rounds: S.settings.rounds, words: LENGTHS[S.settings.length] || 250,
-    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse,
+    devil: S.settings.devil && picked.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: S.settings.compact,
     seats: picked, devilIdx: picked[picked.length - 1].idx,
     moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -690,7 +722,7 @@ async function startFollowUp(parent) {
     id: uid(), createdAt: Date.now(), question: q,
     parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
     rounds: parent.rounds, words: parent.words || LENGTHS[S.settings.length] || 250,
-    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse,
+    devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: S.settings.compact,
     seats, devilIdx: seats[seats.length - 1].idx,
     moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
@@ -821,11 +853,11 @@ async function runSummary(rec) {
   rec.moderator.status = 'active';
   rec.summary = { id: 'summary', label: 'Moderator', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
   render();
-  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec, rec.summary.compact), 0);
+  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec, rec.summary.compact), 0, { temperature: 0.3 });
 }
 
 /** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
-async function runTurn(rec, target, turn, buildMsgs, n) {
+async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
   let autoTries = 0, quietRetries = 0, rateRetries = 0;
   const where = n ? `Round ${n}` : 'the summary';
   for (;;) {
@@ -834,7 +866,8 @@ async function runTurn(rec, target, turn, buildMsgs, n) {
     refresh(rec);
     const started = Date.now();
     try {
-      const full = await chat(target, buildMsgs(), d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal);
+      const full = await chat(target, buildMsgs(), d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal,
+        { lowThinking: rec.compact && target.idx !== 'M', ...opts });
       const clean = stripThink(full);
       if (!clean) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
       turn.text = clean; turn.status = 'done';
@@ -1081,6 +1114,7 @@ function setupHTML() {
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
+      ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
@@ -1215,6 +1249,7 @@ function settingsHTML() {
       <div class="row"><button class="btn sm" data-ctest="${c.id}">Test</button><button class="btn sm" data-cedit="${c.id}">Edit</button><button class="btn sm danger" data-cdel="${c.id}">Remove</button></div></div>`).join('')}
     <button class="btn block" data-act="addCustom">+ Add custom AI</button>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
+      ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}</div>

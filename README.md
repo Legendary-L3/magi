@@ -15,6 +15,10 @@ Type a question or scenario. Four free AI models from different companies argue 
 
 **Live fact-check (optional):** after the debate, a model with live web search (Gemini + Google Search, or Groq's web-search model as a backup) checks the key facts, marks each ✅ / ❌ / ❓, and lists tappable sources. The verdict then uses the results. It costs 1 extra request, from the free search allowance.
 
+**Fair debate rules:** seats are anonymous (Seat A–D) inside the debate, so models judge arguments, not brands. In each rebuttal a model must first state the strongest argument against its own view, and every reply ends with its *Key premises*. The moderator works at a low temperature and may only rate confidence High when models from different companies agree on verified facts.
+
+**Compact mode (optional):** shorter, bullet-only arguments, and reasoning models are asked to think less (where the provider supports it). This uses roughly half the tokens, so free limits last longer. The verdict stays in normal English.
+
 Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
 
 ## Free models only
