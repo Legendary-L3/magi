@@ -1,0 +1,11 @@
+# Lets Cloudflare deploy the relay straight from this folder (Workers & Pages → magi-relay → Settings → Builds → Connect,
+# root directory: relay). The name must match your Worker's name in Cloudflare.
+name = "magi-relay"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+# Keep the variables you set in the dashboard (CF_ACCOUNT_ID); secrets such as CF_API_TOKEN are always kept.
+keep_vars = true
+
+# Cloudflare's free image models, for 🎨 Create (guide step 6).
+[ai]
+binding = "AI"

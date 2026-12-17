@@ -54,8 +54,21 @@ Validate works without this, but then the panel judges the look from the page co
 
 The free plan includes 10 minutes of browser time a day. One screenshot takes a few seconds, so that's roughly 100 checks a day. When it runs out, Validate still runs, without the screenshot, until midnight UTC.
 
+## Easier on a phone: let Cloudflare take the code from GitHub
+Pasting into Cloudflare's code editor is hard on an iPhone. Instead, connect the Worker to this repository once: Cloudflare then deploys the relay code itself, switches on the image models (step 6), and updates the relay whenever it changes here.
+
+1. Open your `magi-relay` Worker → **Settings** → **Builds** → **Connect**.
+2. Pick **GitHub**, sign in, and allow Cloudflare to access your `magi` repository.
+3. Repository: `magi`, branch: `main`. **Root directory: `relay`**. Leave the build command empty and the deploy command as `npx wrangler deploy`.
+4. Optional: under **Build watch paths**, set Include to `relay/*` so only relay changes trigger a deploy.
+5. Save. Cloudflare deploys within a minute or two (see **Deployments**). Your address and your `CF_ACCOUNT_ID` / `CF_API_TOKEN` settings stay as they are.
+
+Your Worker must be called exactly `magi-relay` (the name in `relay/wrangler.toml`), or the build fails with a name error.
+
 ## 6. Pictures for 🎨 Create (optional, free)
 Create uses Cloudflare's own image models (FLUX.2 klein and FLUX.1 schnell). You connect them to the Worker once; there is no key to copy.
+
+If you connected the Worker to GitHub (above), this step is already done: skip to 5.
 
 1. Open your `magi-relay` Worker → **Settings** → **Bindings** → **Add binding** (on some screens: **Add** → **Binding**).
 2. Pick **Workers AI** → **Add binding**.
