@@ -187,3 +187,27 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .body.clamp { max-height: 3.2em; }
 .body.clamp.tall { max-height: 7.5em; }
 .more { margin-top: 2px; }
+
+/* ---- Build track */
+.row.wrap { flex-wrap: wrap; }
+.final { border: 1px solid transparent; background: linear-gradient(var(--panel), var(--panel)) padding-box, linear-gradient(135deg, #ffd27a, #e0902f) border-box; border-radius: var(--r); padding: 14px 16px; margin: 14px 0; }
+.final .vh { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 800; letter-spacing: .14em; font-size: 13px; color: #ffd27a; }
+.final .vh .model { letter-spacing: 0; font-weight: 500; color: var(--muted); margin-left: auto; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
+.toolbar .btn.on { border-color: #ffd27a; color: #ffd27a; }
+.body pre { position: relative; }
+.copycode { position: absolute; top: 6px; right: 6px; font-size: 12px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--accent); }
+.doc.checklist li { list-style: none; margin-left: -18px; }
+.doc.checklist li .chk { width: 18px; height: 18px; margin: 0 8px 0 0; vertical-align: -3px; accent-color: #ffd27a; }
+.doc.checklist li.done { color: var(--muted); text-decoration: line-through; }
+.doc.checklist li.done pre, .doc.checklist li.done code { text-decoration: none; }
+.body table { border-collapse: collapse; width: 100%; font-size: 13px; display: block; overflow-x: auto; margin: 8px 0; }
+.body td { border: 1px solid var(--line); padding: 5px 7px; vertical-align: top; }
+.body table tr:first-child td { font-weight: 700; background: var(--panel2); }
+#print { display: none; }
+@media print {
+  body > *:not(#print) { display: none !important; }
+  #print { display: block; color: #000; background: #fff; font: 12pt/1.45 -apple-system, Helvetica, Arial, sans-serif; padding: 0 8mm; }
+  #print pre { white-space: pre-wrap; background: #f3f3f3; padding: 8px; border-radius: 4px; font-size: 10pt; }
+  #print h1 { font-size: 18pt; } #print h2, #print h3, #print h4 { color: #222; }
+}

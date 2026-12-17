@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.21';
+const APP_VERSION = '1.22';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -118,7 +118,15 @@ function md(src) {
     if (!line.trim()) { flush(); close(); continue; }
     if ((m = line.match(/^\s*(#{1,6})\s+(.*)$/))) { flush(); close(); const l = Math.min(4, m[1].length + 1); html += `<h${l}>${inlineMd(m[2])}</h${l}>`; continue; }
     if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) { flush(); if (list !== 'ul') { close(); html += '<ul>'; list = 'ul'; } html += `<li>${inlineMd(m[1])}</li>`; continue; }
-    if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { flush(); if (list !== 'ol') { close(); html += '<ol>'; list = 'ol'; } html += `<li>${inlineMd(m[1])}</li>`; continue; }
+    if ((m = line.match(/^\s*(\d+)[.)]\s+(.*)$/))) { flush(); if (list !== 'ol') { close(); html += `<ol start="${m[1]}">`; list = 'ol'; } html += `<li>${inlineMd(m[2])}</li>`; continue; }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flush(); close();
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) continue; // header separator row
+      const cells = line.trim().slice(1, -1).split('|').map(c => `<td>${inlineMd(c.trim())}</td>`).join('');
+      if (html.endsWith('</table>')) html = html.slice(0, -8) + `<tr>${cells}</tr></table>`;
+      else html += `<table><tr>${cells}</tr></table>`;
+      continue;
+    }
     if ((m = line.match(/^\s*&gt;\s?(.*)$/))) { flush(); close(); html += `<blockquote>${inlineMd(m[1])}</blockquote>`; continue; }
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) { flush(); close(); html += '<hr>'; continue; }
     close(); para.push(line);
@@ -181,6 +189,9 @@ const S = {
   run: null,         // { rec, ctrl, stopped } while a debate is running
   draft: '',
   followDraft: null, // text of a follow-up being typed (null = box closed)
+  buildDraft: null,  // text of a Build instruction being typed under a debate (null = box closed)
+  mode: 'debate',    // setup screen: 'debate' or 'build'
+  checklist: false,  // show the final build as tick boxes
   open: new Set(),   // ids of cards the user expanded
   noThink: new Set(), // models that rejected the 'think less' setting
   history: [],
@@ -393,10 +404,19 @@ function rankModels({ exclude = new Set(), makers = new Set(), providers = {} } 
 function moderatorRank(exclude = new Set(), makers = new Set(), failed = new Set()) {
   const all = availableModels().filter(m => !failed.has(ref(m))).sort((a, b) => b.score - a.score);
   const free = all.filter(m => !exclude.has(ref(m)));
-  const strong = free.filter(m => m.score >= 80);
-  // Order: strong & unused (other company first) → a strong model that also sits at the table → anything else.
-  const seatedStrong = all.filter(m => exclude.has(ref(m)) && m.score >= 80);
-  return [...strong.filter(m => !makers.has(m.maker)), ...strong.filter(m => makers.has(m.maker)), ...seatedStrong, ...free.filter(m => m.score < 80)];
+  const other = free.filter(m => !makers.has(m.maker));
+  // A judge from a company with no seat matters more than raw strength: a decent outsider beats a strong insider.
+  const order = [
+    ...other.filter(m => m.score >= 80), ...other.filter(m => m.score >= 60),
+    ...free.filter(m => m.score >= 80), ...all.filter(m => exclude.has(ref(m)) && m.score >= 80), ...free,
+  ];
+  const seen = new Set();
+  return order.filter(m => !seen.has(ref(m)) && seen.add(ref(m)));
+}
+/** Seats made by the same company as the moderator, e.g. ["Seat B"]. */
+function sameCompanyAsModerator(rec) {
+  if (!rec.moderator) return [];
+  return rec.seats.filter(s => s.status === 'active' && s.maker === rec.moderator.maker).map(s => s.label);
 }
 /** Decide who sits at the table. Pinned models are checked to still be free & listed. */
 function planTable() {
@@ -407,14 +427,14 @@ function planTable() {
     if (r === 'auto') return;
     const m = findModel(r);
     if (m) { seats[i] = m; take(m); }
-    else notices.push(`Seat ${i + 1}: ${refName(r)} is no longer available as a free model, so another was picked automatically.`);
+    else notices.push(`Seat ${'ABCD'[i]}: ${refName(r)} is no longer available as a free model, so another was picked automatically.`);
   });
   seats.forEach((m, i) => {
     if (m) return;
     const pick = rankModels({ exclude, makers, providers: prov })[0];
     if (!pick) return;
     if (S.settings.diverse && makers.has(pick.maker) && seats.filter(Boolean).length >= 2) {
-      notices.push(`Seat ${i + 1} left empty: no free model from a different company is available, and "One seat per company" is on.`);
+      notices.push(`Seat ${'ABCD'[i]} left empty: no free model from a different company is available, and "One seat per company" is on.`);
       return;
     }
     seats[i] = pick; take(pick);
@@ -622,11 +642,15 @@ function transcript(rec, beforeRound, compact = false) {
 function participants(rec) {
   return rec.seats.filter(s => s.status === 'active').map(s => s.label).join(', ');
 }
+const todayStr = () => new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+const dateNote = () => `Today is ${todayStr()}. Your training data may be out of date: for anything that changes over time (AI model names and versions, prices, free-tier limits, APIs, laws), say it may have changed and should be checked, rather than stating old values as current.`;
 const words = rec => rec.compact ? Math.round((rec.words || 250) * 0.6) : rec.words;
 function seatMessages(rec, seat, n, prior) {
   const sys = [
     `You are ${seat.label}, one of several AI models from different companies taking part in a structured debate.`,
     `Participants: ${participants(rec)}. Identities are hidden so that arguments are judged on merit, not on who made them.`,
+    dateNote(),
+    `In the transcript, your own earlier replies are marked "${seat.label} (you)". Never argue against your own earlier points as if another seat had made them.`,
     'Rules:',
     '- Think independently. Do not agree just to be agreeable; concede a point only when an argument actually convinces you.',
     '- Be concrete: give reasons, evidence, examples and numbers where you can. Be honest about uncertainty, and never invent facts, settings or numbers.',
@@ -643,7 +667,8 @@ function seatMessages(rec, seat, n, prior) {
     user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk. Finish with "Key premises:".`;
   } else {
     const last = n === rec.rounds;
-    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${prior}\n\n` +
+    const mine = prior.split(`**${seat.label}:**`).join(`**${seat.label} (you):**`);
+    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate so far:\n\n${mine}\n\n` +
       `This is rebuttal round ${n - 1} of ${rec.rounds - 1}${last ? ' (the final round)' : ''}. Respond to the others:\n` +
       '1. Steelman: in one fair sentence, state the STRONGEST argument against your position and which seat made it.\n' +
       '2. Where you disagree: challenge the weakest arguments directly, with reasons.\n' +
@@ -676,11 +701,13 @@ function moderatorMessages(rec, compact = false) {
   const roster = rec.rosterLog.length ? `\n\nRoster changes during the debate:\n- ${rec.rosterLog.join('\n- ')}` : '';
   const crowd = crowding(rec);
   const sameCo = crowd.length ? `\n\nIMPORTANT: by the end, several seats were models from the same company (${crowd.join(', ')}). Agreement among same-company models is weak evidence (they share training and blind spots). Say this plainly in the Verdict and lower your Confidence accordingly.` : '';
+  const kin = sameCompanyAsModerator(rec);
+  const self = kin.length ? `\n\nNote: you are made by the same company as ${kin.join(' and ')}. Be especially careful not to favour ${kin.length > 1 ? 'them' : 'it'}: hold ${kin.length > 1 ? 'them' : 'it'} to exactly the same standard as everyone else.` : '';
   const devilSeat = rec.seats.find(s => s.idx === rec.devilIdx);
   const devil = rec.devil && devilSeat ? `\n\nNote: ${devilSeat.label} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
-  const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made. Seats are anonymous (Seat A–D): refer to them by seat. Judge arguments on evidence and reasoning, not on how confident or long they are.';
+  const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made. Seats are anonymous (Seat A–D): refer to them by seat. Judge arguments on evidence and reasoning, not on how confident or long they are. ' + dateNote();
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${devil}${fc}\n\n` +
+  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${self}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -785,7 +812,7 @@ async function startFollowUp(parent) {
     return toast('Not enough models are available right now. Try again later.', 4000);
   }
   let mod = parent.moderator && findModel(parent.moderator.ref);
-  if (!mod) mod = rankModels({ exclude })[0] || rankModels()[0];
+  if (!mod || makers.has(mod.maker)) mod = moderatorRank(exclude, makers)[0] || mod || rankModels()[0];
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
     parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
@@ -824,7 +851,12 @@ async function runDebate(rec) {
       const jobs = active.map(seat => {
         const turn = { id: uid(), seatIdx: seat.idx, label: seat.label, color: seat.color, text: '', status: 'streaming', notes: [] };
         round.turns.push(turn);
-        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, turn.compact ? priorShort : prior), n);
+        const before = n >= 2 && rec.feed[n - 2]?.turns.find(t => t.seatIdx === seat.idx && t.status === 'done')?.text;
+        const validate = before ? txt => similarity(txt, before) > 0.6 ? {
+          note: `${seat.label} repeated its previous reply almost word for word, so it was asked to answer the new points instead.`,
+          prompt: 'IMPORTANT: your reply repeated your previous one almost word for word. Do not repeat yourself. Respond specifically to what the other seats said in the most recent round, and update your position if their arguments warrant it.',
+        } : null : null;
+        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, turn.compact ? priorShort : prior), n, { validate });
       });
       render();
       await Promise.all(jobs);
@@ -867,13 +899,15 @@ function factCheckMessages(rec, checker) {
   const sources = checker.provider === 'google'
     ? 'Do not write URLs yourself; your sources are attached automatically.'
     : 'After each item, add the source as a Markdown link, e.g. [example.com](https://example.com/page).';
-  const sys = `You are a careful fact-checker with live web search. Today is ${today}. Search the web before judging each claim. Never mark something confirmed without finding it.`;
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nDebate transcript:\n\n${transcript(rec, Infinity)}\n\n` +
-    'Pick up to 6 FACTUAL claims from the debate that matter most for the answer, especially anything that changes over time ' +
+  const sys = `You are a careful fact-checker with live web search. Today is ${today}. Search the web before judging each claim. Never mark something confirmed without finding it. Check that each fact is still true TODAY, not just that it was true once: prefer sources from the last 12 months, watch for retired products and changed limits or prices, and if the newest source you can find is old, mark the claim ❓ and say so.`;
+  const build = rec.kind === 'build';
+  const material = build ? `The team's document:\n\n${currentDoc(rec)}` : `Debate transcript:\n\n${transcript(rec, Infinity)}`;
+  const user = followCtx(rec) + `${build ? 'Task' : 'Question / scenario'}:\n"""\n${rec.question}\n"""\n\n${material}\n\n` +
+    `Pick up to 6 FACTUAL claims from the ${build ? 'document' : 'debate'} that matter most for the ${build ? 'result' : 'answer'}, especially anything that changes over time ` +
     '(prices, free tiers, availability, limits, laws, dates, numbers, recent events). Ignore opinions and predictions. ' +
     'Search the web to check each one. Reply in Markdown, under 350 words:\n' +
-    '## Fact-check\n- ✅ **Claim** (Seat N): what you found\n- ❌ **Claim** (Seat N): what is actually true\n- ❓ **Claim** (Seat N): could not verify, and why\n' +
-    `**Bottom line:** one sentence on whether the debate's key facts hold up.\n${sources}`;
+    `## Fact-check\n- ✅ **Claim** (${build ? 'Step N' : 'Seat N'}): what you found\n- ❌ **Claim** (${build ? 'Step N' : 'Seat N'}): what is actually true now\n- ❓ **Claim** (${build ? 'Step N' : 'Seat N'}): could not verify, and why\n` +
+    `**Bottom line:** one sentence on whether the ${build ? "document's" : "debate's"} key facts hold up.\n${sources}`;
   return [{ role: 'system', content: sys }, { role: 'user', content: user }];
 }
 async function runFactCheck(rec) {
@@ -921,7 +955,23 @@ async function runSummary(rec) {
   rec.moderator.status = 'active';
   rec.summary = { id: 'summary', label: 'Moderator', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
   render();
-  await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec, rec.summary.compact), 0, { temperature: 0.3 });
+  const ok = await runTurn(rec, rec.moderator, rec.summary, () => moderatorMessages(rec, rec.summary.compact), 0, { temperature: 0.3 });
+  const warn = ok && confidenceWarning(rec);
+  if (warn) { rec.summary.notes.push(warn); refresh(rec); }
+}
+/** The moderator must not say "High" while its own report lists open disagreements or the fact-check found errors. */
+function confidenceWarning(rec) {
+  const t = rec.summary?.text || '';
+  const conf = (t.match(/##\s*Confidence\s*\n+\s*[*_]*\s*(High|Medium|Low)/i) || [])[1];
+  if (!conf || conf.toLowerCase() !== 'high') return null;
+  const dis = (t.match(/##\s*Where they disagree\s*\n([\s\S]*?)(?=\n##|$)/i) || [])[1] || '';
+  const bullets = (dis.match(/^\s*[-*•]\s+/gm) || []).length;
+  const reasons = [];
+  if (bullets >= 2) reasons.push(`its report lists ${bullets} open disagreements`);
+  if (rec.factcheck?.status === 'done' && /❌/.test(rec.factcheck.text)) reasons.push('the fact-check found claims that were wrong');
+  if (crowding(rec).length) reasons.push('several seats are from the same company');
+  if (sameCompanyAsModerator(rec).length) reasons.push(`the moderator is from the same company as ${sameCompanyAsModerator(rec).join(' and ')}`);
+  return reasons.length ? `⚠ The moderator rated confidence High, but ${reasons.join(', and ')}. Treat it as Medium at most.` : null;
 }
 
 /** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
@@ -934,10 +984,15 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
     refresh(rec);
     const started = Date.now();
     try {
-      const full = await chat(target, buildMsgs(), d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal,
+      const msgs = buildMsgs();
+      if (turn.nudge) { const last = msgs[msgs.length - 1]; msgs[msgs.length - 1] = { ...last, content: last.content + '\n\n' + turn.nudge }; }
+      const full = await chat(target, msgs, d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal,
         { lowThinking: rec.compact && target.idx !== 'M', ...opts });
       const clean = stripThink(full);
       if (!clean) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
+      // A reply that misses the brief (e.g. repeats itself word for word) gets one second chance with a clear instruction.
+      const why = !turn.nudge && opts.validate?.(clean);
+      if (why) { turn.nudge = why.prompt; turn.notes.push(why.note); continue; }
       turn.text = clean; turn.status = 'done';
       refresh(rec); DB.put(rec).catch(() => {});
       return true;
@@ -999,6 +1054,19 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
   }
 }
 
+/** Share of 4-word phrases two texts have in common (0–1). */
+function similarity(a, b) {
+  const grams = t => {
+    const w = t.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean), out = new Set();
+    for (let i = 0; i + 4 <= w.length; i++) out.add(w.slice(i, i + 4).join(' '));
+    return out;
+  };
+  const A = grams(a), B = grams(b);
+  if (!A.size || !B.size) return 0;
+  let n = 0; for (const g of A) if (B.has(g)) n++;
+  return n / Math.min(A.size, B.size);
+}
+
 function waitVisible() {
   if (!document.hidden) return new Promise(r => setTimeout(r, 800));
   return new Promise(r => {
@@ -1021,7 +1089,7 @@ async function summarizeNow(rec) {
   try {
     if (catalogStale()) await refreshCatalog();
     if (!rec.moderator || rec.moderator.status === 'dropped') {
-      const m = rankModels({ exclude: new Set(rec.failedRefs) })[0];
+      const m = moderatorRank(new Set(rec.seats.map(x => x.ref)), new Set(rec.seats.filter(x => x.status === 'active').map(x => x.maker)), new Set(rec.failedRefs))[0];
       if (m) rec.moderator = { ...seatFromModel(m, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR };
     }
     await runSummary(rec);
@@ -1030,6 +1098,458 @@ async function summarizeNow(rec) {
     S.run = null; wakeLock(false); document.title = 'MAGI';
     await DB.put(rec); render();
   }
+}
+
+// ---------------------------------------------------------------- build track
+// After a debate (or straight from an idea), the panel writes ONE document together:
+// seat by seat, each rewrites the whole thing, then everyone reviews it, then the editor (moderator) finalizes it.
+const DOC_WORDS = { short: 800, normal: 1500, long: 2500 };
+const BUILD_PRESETS = [
+  ['Deployment guide', 'Write a step-by-step deployment guide for this, from zero to live, for a beginner. Include every sign-up, setting and command.'],
+  ['Project plan', 'Write a project plan: phases, tasks, time estimates, costs, and the first week in detail.'],
+  ['Checklist', 'Turn this into a practical, ordered checklist I can work through.'],
+  ['Starter code', 'Write the starter code and files for this, plus setup and run instructions.'],
+];
+const wc = t => (String(t || '').match(/\S+/g) || []).length;
+const DOC_MARK = /^\s*[*_#]*\s*={3,}\s*DOCUMENT\s*={3,}\s*[*_]*\s*$/mi;
+const NOTES_MARK = /^\s*[*_#]*\s*={3,}\s*NOTES\s*={3,}\s*[*_]*\s*$/mi;
+function unwrapFence(t) {
+  const m = t.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i);
+  return m ? m[1] : t;
+}
+/** The document part of a reply (after ===DOCUMENT===, before ===NOTES===). */
+function docOf(text) {
+  const t = stripThink(text);
+  const parts = t.split(DOC_MARK);
+  const doc = parts.length > 1 ? parts.slice(1).join('\n') : t.replace(/^\s*CHANGES:[\s\S]*?\n\s*\n(?=#)/i, '');
+  return unwrapFence(doc.split(NOTES_MARK)[0].trim()).trim();
+}
+function changesOf(text) {
+  const parts = stripThink(text).split(DOC_MARK);
+  return parts.length > 1 ? parts[0].replace(/^\s*[*_]*CHANGES:?[*_]*\s*/i, '').trim().slice(0, 700) : '';
+}
+function notesOf(text) {
+  const parts = stripThink(text).split(NOTES_MARK);
+  return parts.length > 1 ? parts.slice(1).join('\n').trim() : '';
+}
+const passTurns = rec => rec.feed.filter(r => r.kind === 'pass').flatMap(r => r.turns);
+function currentDoc(rec) {
+  const t = passTurns(rec).filter(x => x.status === 'done' && x.doc).pop();
+  return t ? t.doc : '';
+}
+function currentAuthor(rec) {
+  const t = passTurns(rec).filter(x => x.status === 'done' && x.doc).pop();
+  return t ? `version ${t.version}, by ${t.label}` : '';
+}
+
+/** Same panel as a debate where possible; a seat whose model is gone gets a new one. Moderator from another company. */
+function pickPanel(parent) {
+  const notices = [], exclude = new Set(), makers = new Set(), prov = {}, seats = [];
+  const keep = parent.seats.map(s => findModel(s.ref));
+  keep.forEach(m => { if (m) { exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1; } });
+  parent.seats.forEach((s, i) => {
+    let m = keep[i];
+    if (!m) {
+      m = rankModels({ exclude, makers, providers: prov })[0];
+      if (!m) return;
+      exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1;
+      notices.push(`${s.label}: ${s.name} isn't available right now, so ${m.name} takes its seat.`);
+    }
+    seats.push(seatFromModel(m, s.idx));
+  });
+  let mod = parent.moderator && findModel(parent.moderator.ref);
+  if (!mod || makers.has(mod.maker)) mod = moderatorRank(exclude, makers)[0] || mod || null;
+  return { seats, notices, mod };
+}
+const modelScore = s => findModel(s.ref)?.score ?? scoreOf(s.id);
+/** Who writes first: the seat the debate's verdict backed (else the strongest); the strongest model edits last. */
+function buildOrder(rec, parent) {
+  const seats = rec.seats.filter(s => s.status === 'active');
+  const verdict = ((parent?.summary?.text || '').match(/##\s*Verdict\s*\n([\s\S]*?)(?=\n##|$)/i) || [])[1] || '';
+  const mentions = s => (verdict.match(new RegExp(s.label.replace(' ', '\\s+') + '\\b', 'g')) || []).length;
+  let first = seats.slice().sort((a, b) => mentions(b) - mentions(a))[0];
+  if (!first || !mentions(first)) first = seats.slice().sort((a, b) => modelScore(b) - modelScore(a))[0];
+  const rest = seats.filter(s => s !== first).sort((a, b) => modelScore(a) - modelScore(b));
+  return [first, ...rest].map(s => s.idx);
+}
+
+function buildSys(rec, seat) {
+  const red = rec.devil && seat.idx === rec.devilIdx;
+  return [
+    `You are ${seat.label}, one of several AI models from different companies working as a team to produce ONE practical document that a person will actually follow.`,
+    dateNote(),
+    'Rules:',
+    '- Be concrete and correct: exact steps, exact commands, real menu names and settings. Never invent APIs, flags, prices or limits. If you are not sure something is current, keep it but mark it "⚠ Verify:".',
+    '- Write for the person following it: say where each step happens (which website, app or terminal) and how they can tell it worked.',
+    '- Number the main steps. Use headings and bullets. No tables.',
+    '- When the document includes files, put each file in its own fenced code block, with its path on the line right before it, like: File: `src/index.js`',
+    `- Keep the prose under about ${DOC_WORDS[rec.length] || 1500} words (code and files don't count). No filler.`,
+    red ? '- SPECIAL ROLE: you are the red team. Hunt for what would break: missing steps, wrong or outdated commands, hidden costs, security holes, things a beginner would get stuck on. Fix them in your version and list them under CHANGES.' : '',
+  ].filter(Boolean).join('\n');
+}
+function buildIntro(rec, compact) {
+  const ctx = rec.context && !compact ? `Background: this builds on an earlier MAGI debate.\n\n${rec.context}\n\n---\n\n` : '';
+  return ctx + `TASK:\n"""\n${rec.question}\n"""\n\n`;
+}
+function buildMessages(rec, seat, compact) {
+  const doc = currentDoc(rec);
+  let user = buildIntro(rec, compact);
+  if (!doc) {
+    user += 'You write the first draft. Reply in exactly this format:\nCHANGES:\n- First draft.\n===DOCUMENT===\n(the complete document in Markdown)';
+  } else {
+    const log = compact ? '' : passTurns(rec).filter(t => t.status === 'done' && t.changes).slice(-6)
+      .map(t => `- v${t.version} (${t.label}): ${t.changes.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+    user += `CURRENT DOCUMENT (${currentAuthor(rec)}):\n<<<\n${doc}\n>>>\n\n` + (log ? `Change notes so far:\n${log}\n\n` : '') +
+      'Your turn: review it critically and write an improved version. Fix errors and outdated facts, fill gaps, correct commands, improve the order, cut fluff. ' +
+      'Keep everything that is good: do not drop steps, sections or files unless they are wrong. ' +
+      'Reply in exactly this format:\nCHANGES:\n- (3–6 bullets: what you changed and why; name problems you found)\n===DOCUMENT===\n(the COMPLETE updated document, not a list of edits)';
+  }
+  return [{ role: 'system', content: buildSys(rec, seat) }, { role: 'user', content: user }];
+}
+function reviewMessages(rec, seat, compact) {
+  const user = buildIntro(rec, compact) + `FINAL DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
+    'Final review. Do NOT rewrite it. Review it as if you had to follow it tomorrow. Reply in Markdown, under 300 words:\n' +
+    '## Blockers\n(anything that would make it fail, each with the exact fix; or "None")\n' +
+    '## Fixes\n(smaller mistakes, missing steps, outdated facts, each with the exact fix; or "None")\n' +
+    '## Score\nN/10, one sentence why.';
+  return [{ role: 'system', content: buildSys(rec, seat) }, { role: 'user', content: user }];
+}
+function editorMessages(rec, compact) {
+  const reviews = (rec.feed.find(r => r.kind === 'review')?.turns || []).filter(t => t.status === 'done')
+    .map(t => `### ${t.label}\n${t.text}`).join('\n\n');
+  const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK of the draft (trust it over the draft):\n${rec.factcheck.text}` : '';
+  const sys = `You are the editor. You did not write the drafts. ${dateNote()} Produce the final, clean version of the team's document. ` +
+    'Keep its format: numbered steps, headings, no tables, and "File: `path`" on the line before each file\'s code block.';
+  const user = buildIntro(rec, compact) + `LATEST DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
+    (reviews ? `THE TEAM'S REVIEWS:\n\n${reviews}` : '(No reviews were written.)') + fc + '\n\n' +
+    'Instructions: apply every blocker fix, and every other fix that is clearly correct, raised by 2 or more reviewers, or confirmed by the fact-check. ' +
+    'Correct anything the fact-check proved wrong. Do not add untested extras. Do not mention seats or reviewers inside the document.\n' +
+    'Reply in exactly this format:\n===DOCUMENT===\n(the final complete document in Markdown)\n===NOTES===\n' +
+    '## Open issues\n(bullets: disagreements that remain and anything the person must verify, naming seats; or "None")\n' +
+    '## Confidence\nHigh / Medium / Low, with one sentence why. High only if no blockers remain and the reviewers scored it 8/10 or more on average.';
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+function scoreOfReview(t) {
+  const sec = (t.match(/##\s*Score[\s\S]*$/i) || [t])[0];
+  const m = sec.match(/(\d+(?:\.\d+)?)\s*\/\s*10/);
+  return m ? Number(m[1]) : null;
+}
+
+async function startBuild(parent) {
+  if (S.run) return toast('Something is already running');
+  const q = (parent ? S.buildDraft || '' : S.draft).trim();
+  if (!q) return toast(parent ? 'Type what the team should build first' : 'Describe your idea and what to build first');
+  if (!availableModels().length && !Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key or custom AI first'); return switchTab('settings'); }
+  const btn = $(parent ? '#buildBtn' : '#startBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
+  if (catalogStale()) await refreshCatalog();
+  let seats, notices, mod;
+  if (parent) ({ seats, notices, mod } = pickPanel(parent));
+  else { const plan = planTable(); seats = plan.seats.map((m, i) => m && seatFromModel(m, i)).filter(Boolean); notices = plan.notices; mod = plan.moderator; }
+  if (seats.length < 2) {
+    if (btn) { btn.disabled = false; btn.textContent = parent ? 'Start build' : 'Start build'; }
+    return toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
+  }
+  const rec = {
+    id: uid(), createdAt: Date.now(), kind: 'build', question: q,
+    parentId: parent?.id || null, parentQuestion: parent?.question || '', context: parent ? buildContext(parent) : '',
+    rounds: parent ? parent.rounds : S.settings.rounds, length: S.settings.length,
+    devil: S.settings.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: false,
+    seats, moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Editor', color: MOD_COLOR } : null,
+    notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', version: 0, checks: {},
+  };
+  rec.order = buildOrder(rec, parent);
+  rec.devilIdx = rec.devil ? rec.order[Math.min(1, rec.order.length - 1)] : null;
+  if (parent) S.buildDraft = null; else S.draft = '';
+  S.current = rec; S.open.clear(); S.checklist = false;
+  await DB.put(rec);
+  window.scrollTo(0, 0);
+  runBuild(rec);
+}
+
+async function runBuild(rec) {
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true); render();
+  try {
+    const laps = Math.max(1, rec.rounds - 1);
+    for (let lap = rec.feed.filter(r => r.kind === 'pass').length + 1; lap <= laps && !S.run.stopped; lap++) {
+      const round = { n: lap, kind: 'pass', title: lap === 1 ? 'Draft and rewrites' : `Rewrite lap ${lap}`, turns: [] };
+      rec.feed.push(round);
+      for (const idx of rec.order) {
+        if (S.run.stopped) break;
+        const seat = rec.seats.find(s => s.idx === idx);
+        if (!seat || seat.status !== 'active') continue;
+        const prev = currentDoc(rec);
+        const turn = { id: uid(), seatIdx: seat.idx, label: seat.label, color: seat.color, text: '', status: 'streaming', notes: [] };
+        round.turns.push(turn); render();
+        const validate = txt => {
+          const d = docOf(txt);
+          if (!prev && wc(d) < 60) return { note: `${seat.label}'s draft was too short, so it was asked for a complete one.`, prompt: 'IMPORTANT: your draft was too short or missing. Write the complete document after the ===DOCUMENT=== line.' };
+          if (prev && wc(d) < wc(prev) * 0.55) return {
+            note: `${seat.label}'s version was much shorter than the one before it, so it was asked for the complete document.`,
+            prompt: `IMPORTANT: your version had ${wc(d)} words but the current document has ${wc(prev)}. Output the COMPLETE updated document after ===DOCUMENT===, keeping every good step, section and file. Do not summarize or shorten it.`,
+          };
+          return null;
+        };
+        const ok = await runTurn(rec, seat, turn, () => buildMessages(rec, seat, turn.compact), lap, { validate });
+        if (ok) {
+          const d = docOf(turn.text);
+          if (prev && wc(d) < wc(prev) * 0.55) turn.notes.push('This version dropped too much of the document, so the team kept working from the previous version.');
+          else { turn.doc = d; turn.changes = changesOf(turn.text); turn.version = ++rec.version; }
+        }
+        await DB.put(rec);
+      }
+    }
+    if (!S.run.stopped && !currentDoc(rec)) { rec.notices.push('No model managed to write a draft, so there is nothing to finalize.'); return; }
+    if (!S.run.stopped) {
+      const active = rec.seats.filter(s => s.status === 'active');
+      const round = { n: laps + 1, kind: 'review', title: 'Final review (everyone at once)', turns: [] };
+      rec.feed.push(round);
+      const jobs = active.map(seat => {
+        const turn = { id: uid(), seatIdx: seat.idx, label: seat.label, color: seat.color, text: '', status: 'streaming', notes: [] };
+        round.turns.push(turn);
+        return runTurn(rec, seat, turn, () => reviewMessages(rec, seat, turn.compact), laps + 1);
+      });
+      render();
+      await Promise.all(jobs);
+      await DB.put(rec);
+    }
+    if (!S.run.stopped && rec.factCheck) await runFactCheck(rec);
+    if (!S.run.stopped) await runFinal(rec);
+  } catch (e) {
+    console.error(e);
+    rec.notices.push('Unexpected error: ' + (e.message || e));
+  } finally {
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null; wakeLock(false); document.title = 'MAGI';
+    await DB.put(rec); render();
+  }
+}
+async function runFinal(rec) {
+  if (!rec.moderator) { rec.notices.push('No model was available to write the final version. The latest draft is below.'); return; }
+  rec.moderator.status = 'active';
+  rec.summary = { id: 'summary', label: 'Editor', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
+  render();
+  const before = currentDoc(rec);
+  const ok = await runTurn(rec, rec.moderator, rec.summary, () => editorMessages(rec, rec.summary.compact), 0, {
+    temperature: 0.3,
+    validate: txt => wc(docOf(txt)) < wc(before) * 0.55 ? {
+      note: 'The editor\'s version was much shorter than the draft, so it was asked for the complete document.',
+      prompt: `IMPORTANT: your final document had ${wc(docOf(txt))} words but the draft has ${wc(before)}. Output the COMPLETE final document after ===DOCUMENT===. Do not summarize it.`,
+    } : null,
+  });
+  if (ok) {
+    rec.finalDoc = docOf(rec.summary.text);
+    rec.finalNotes = notesOf(rec.summary.text);
+    if (wc(rec.finalDoc) < wc(before) * 0.55) { rec.finalDoc = before; rec.summary.notes.push("The editor's version dropped too much, so the team's latest draft is shown instead."); }
+  }
+}
+async function finishBuildNow(rec) {
+  if (S.run) return toast('Something is already running');
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true); render();
+  try {
+    if (catalogStale()) await refreshCatalog();
+    if (!rec.moderator || rec.moderator.status === 'dropped') {
+      const m = moderatorRank(new Set(rec.seats.map(x => x.ref)), new Set(rec.seats.filter(x => x.status === 'active').map(x => x.maker)), new Set(rec.failedRefs))[0];
+      if (m) rec.moderator = { ...seatFromModel(m, 0), idx: 'M', label: 'Editor', color: MOD_COLOR };
+    }
+    await runFinal(rec);
+  } finally {
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null; wakeLock(false); document.title = 'MAGI';
+    await DB.put(rec); render();
+  }
+}
+
+// ---- getting the result out
+const finalDocOf = rec => rec.finalDoc || currentDoc(rec);
+/** Files in the document: a "File: path" line followed by a fenced code block. */
+function filesOf(doc) {
+  const lines = String(doc || '').split('\n'), files = [];
+  const fileLine = /^\s*(?:[-*]\s*)?(?:#{1,6}\s*)?[*_]*\s*(?:File|Filename|Path)\s*[*_]*\s*:\s*[*_]*\s*`?([^`*\s][^`*]*?)`?\s*[*_]*\s*$/i;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(fileLine);
+    if (!m) continue;
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim() && j - i < 3) j++;
+    const open = lines[j]?.match(/^(\s*)```/);
+    if (!open) continue;
+    const indent = open[1].length, body = [];
+    for (j = j + 1; j < lines.length && !/^\s*```\s*$/.test(lines[j]); j++) body.push(lines[j].slice(Math.min(indent, lines[j].search(/\S|$/))));
+    const path = m[1].trim().replace(/^\.?\/+/, '').replace(/\.\.\//g, '');
+    if (path && /[\w-]/.test(path)) files.push({ path, text: body.join('\n') + '\n' });
+    i = j;
+  }
+  const seen = new Map(); for (const f of files) seen.set(f.path, f); // a later version of the same file wins
+  return [...seen.values()];
+}
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = b => { let c = ~0; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return ~c >>> 0; };
+/** A plain (uncompressed) .zip file. */
+function makeZip(files) {
+  const enc = new TextEncoder(), parts = [], central = [];
+  let off = 0;
+  for (const f of files) {
+    const name = enc.encode(f.path), data = enc.encode(f.text), crc = crc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, 0, true); h.setUint16(12, 0x21, true); h.setUint32(14, crc, true); h.setUint32(18, data.length, true);
+    h.setUint32(22, data.length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+    parts.push(h, name, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+    c.setUint16(10, 0, true); c.setUint16(12, 0, true); c.setUint16(14, 0x21, true); c.setUint32(16, crc, true);
+    c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true);
+    c.setUint32(42, off, true);
+    central.push(c, name);
+    off += 30 + name.length + data.length;
+  }
+  const size = central.reduce((n, x) => n + (x.byteLength ?? x.length), 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, size, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, e], { type: 'application/zip' });
+}
+const slug = t => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'magi-build';
+async function shareFile(file, title) {
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+async function copyText(text, what = 'Copied') {
+  try { await navigator.clipboard.writeText(text); toast(`${what} ✓`); }
+  catch { toast('Copy failed: your browser blocked the clipboard'); }
+}
+function buildMarkdown(rec) {
+  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · built by the MAGI team_\n\n${finalDocOf(rec)}\n`;
+  if (rec.finalNotes) out += `\n---\n\n${rec.finalNotes}\n`;
+  return out;
+}
+function buildPrompt(rec) {
+  const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
+  return `I want you to build the project below. A team of AI models planned it in an app called MAGI${rec.parentId ? ', after debating the idea' : ''}.\n\n` +
+    `## Goal\n${rec.question}\n\n` +
+    (rec.context ? `## Background (the debate's conclusion)\n${cut(rec.context, 2500)}\n\n` : '') +
+    `## The plan\n${finalDocOf(rec)}\n\n` +
+    (rec.finalNotes ? `## Open issues from the team\n${rec.finalNotes}\n\n` : '') +
+    '## How to work\n- Follow the plan step by step, but fix anything that is wrong or out of date: check current documentation for versions, prices and limits.\n' +
+    '- Ask me before anything that costs money, needs my accounts or passwords, or cannot be undone.\n' +
+    '- Tell me exactly what I have to do myself (sign-ups, keys, settings), and when.\n' +
+    '- Keep a short checklist of what is done and what is next.\n';
+}
+function printDoc(rec) {
+  let el = $('#print');
+  if (!el) { el = document.createElement('div'); el.id = 'print'; document.body.appendChild(el); }
+  el.innerHTML = `<h1>${esc(rec.question)}</h1><p><i>${esc(fmtDate(rec.createdAt))} · built by the MAGI team</i></p>${md(finalDocOf(rec))}${rec.finalNotes ? '<hr>' + md(rec.finalNotes) : ''}`;
+  setTimeout(() => window.print(), 50);
+}
+function buildShare(rec) {
+  const text = buildMarkdown(rec);
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>Share or export</h3><div class="stack">
+    <button class="btn block" data-s="file">Share as a Markdown file…</button>
+    <button class="btn block" data-s="text">Share as text…</button>
+    <button class="btn block" data-s="pdf">Save as PDF (print)…</button>
+    <button class="btn block" data-s="full">Share everything (with all drafts)…</button>
+    <button class="btn block danger" data-s="delete">Delete this build</button>
+    <button class="btn block" data-s="close">Cancel</button></div>
+    <p class="small muted">For PDF: in the print screen tap Share (or pinch out on the preview), then Save to Files.</p></div>`;
+  el.classList.remove('hidden');
+  el.onclick = async e => {
+    const b = e.target.closest('[data-s]'); if (!b && e.target !== el) return;
+    const a = b ? b.dataset.s : 'close';
+    el.classList.add('hidden');
+    if (a === 'file') await shareFile(new File([text], slug(rec.question) + '.md', { type: 'text/markdown' }), 'MAGI build');
+    else if (a === 'text') { try { await navigator.share({ title: 'MAGI build', text }); } catch (er) { if (er.name !== 'AbortError') copyText(text); } }
+    else if (a === 'pdf') printDoc(rec);
+    else if (a === 'full') { try { await navigator.share({ title: 'MAGI build', text: text + '\n\n---\n\n# How the team got there\n\n' + debateMarkdown(rec) }); } catch (er) { if (er.name !== 'AbortError') copyText(text); } }
+    else if (a === 'delete' && confirm('Delete this build?')) { await DB.del(rec.id); S.current = null; toast('Deleted'); render(); }
+  };
+}
+async function downloadFiles(rec) {
+  const files = filesOf(finalDocOf(rec));
+  if (!files.length) return toast('This build has no files');
+  if (!files.some(f => f.path.toLowerCase() === 'guide.md')) files.push({ path: 'GUIDE.md', text: buildMarkdown(rec) });
+  await shareFile(new File([makeZip(files)], slug(rec.question) + '.zip', { type: 'application/zip' }), 'MAGI build files');
+}
+
+// ---- screens
+function buildPresetsHTML(target) {
+  return `<div class="row wrap" style="margin-top:8px">${BUILD_PRESETS.map(([l], i) => `<button class="btn sm" data-bpreset="${i}" data-for="${target}">${esc(l)}</button>`).join('')}</div>`;
+}
+function buildHTML(rec) {
+  const running = S.run && S.run.rec === rec;
+  const laps = Math.max(1, rec.rounds - 1);
+  let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🛠 build · ${laps} rewrite lap${laps > 1 ? 's' : ''} + review${rec.devil ? ' · red team' : ''}</div>
+    ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ Built from: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
+    <div class="q">${esc(rec.question)}</div>
+    <div class="chips">${(rec.order || rec.seats.map(s => s.idx)).map(i => rec.seats.find(s => s.idx === i)).filter(Boolean).map((s, k) => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${k + 1}. ${esc(s.label)}: ${esc(s.name)}${rec.devil && s.idx === rec.devilIdx ? ' (red team)' : ''}</span>`).join('')}
+    ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Editor: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  const s = rec.summary, doc = finalDocOf(rec);
+  const finished = s?.status === 'done' && rec.finalDoc;
+  if (finished || (!running && doc)) {
+    const files = filesOf(doc);
+    const reviews = (rec.feed.find(r => r.kind === 'review')?.turns || []).filter(t => t.status === 'done');
+    const scores = reviews.map(t => scoreOfReview(t.text)).filter(x => x != null);
+    h += `<section class="final" data-turn="summary"><div class="vh">🛠 ${finished ? 'FINAL BUILD' : 'LATEST DRAFT'} <span class="model">${esc(finished ? s.modelName || '' : currentAuthor(rec))}</span></div>
+      ${(s?.notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      <div class="toolbar">
+        <button class="btn sm" data-act="bCopy">Copy</button>
+        <button class="btn sm" data-act="bShare">Share / PDF</button>
+        <button class="btn sm${S.checklist ? ' on' : ''}" data-act="bChecklist">☑ Checklist <span id="chkProg"></span></button>
+        ${files.length ? `<button class="btn sm" data-act="bZip">⬇ Files (${files.length})</button>` : ''}
+        <button class="btn sm" data-act="bPrompt">🤖 Build prompt</button>
+      </div>
+      <div class="body doc${S.checklist ? ' checklist' : ''}">${md(doc)}</div></section>`;
+    if (rec.finalNotes || scores.length) {
+      h += `<section class="verdict" data-turn="notes"><div class="vh">◎ OPEN ISSUES & CONFIDENCE</div>
+        ${scores.length ? `<p class="small muted">Reviewers' scores: ${scores.join(', ')} (average ${(scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)}/10)</p>` : ''}
+        <div class="body${clampCls('notes', 'tall')}">${md(rec.finalNotes || '')}</div>${rec.finalNotes ? moreHTML('notes') : ''}</section>`;
+    }
+  } else if (s) {
+    h += `<section class="verdict" data-turn="summary"><div class="vh">🛠 FINAL BUILD <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
+      ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}${errorsHTML(s)}
+      <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
+  }
+  h += factCheckHTML(rec);
+  const actions = [];
+  if (!running) {
+    if (!finished && currentDoc(rec)) actions.push(`<button class="btn" data-act="finishBuild">Write final version now</button>`);
+    actions.push(`<button class="btn" data-act="newDebate">New</button>`);
+    actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
+    actions.push(`<button class="btn" data-act="reask">Build again</button>`);
+  }
+  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the team got there</div>`;
+  for (const r of rec.feed) {
+    h += `<div class="round-h">${r.kind === 'review' ? 'Review' : 'Lap ' + r.n} · ${esc(r.title)}</div>`;
+    h += r.turns.map(t => turnHTML(t.version ? { ...t, label: `${t.label} · v${t.version}` } : t)).join('');
+  }
+  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop build</button></div>`;
+  return h;
+}
+/** After each render: copy buttons on code blocks, tick boxes in checklist mode. */
+function decorate() {
+  document.querySelectorAll('#main .body pre').forEach(pre => {
+    if (pre.querySelector('.copycode')) return;
+    pre.insertAdjacentHTML('afterbegin', '<button class="copycode" data-copycode="1">Copy</button>');
+  });
+  const rec = S.current;
+  if (rec?.kind !== 'build' || !S.checklist) return;
+  const items = document.querySelectorAll('#main .final .doc li');
+  let done = 0;
+  items.forEach((li, i) => {
+    const on = !!rec.checks?.[i]; if (on) done++;
+    li.classList.toggle('done', on);
+    li.insertAdjacentHTML('afterbegin', `<input type="checkbox" class="chk" data-chk="${i}"${on ? ' checked' : ''}>`);
+  });
+  const p = $('#chkProg'); if (p) p.textContent = `${done}/${items.length}`;
 }
 
 // ---------------------------------------------------------------- failure prompt (modal)
@@ -1113,13 +1633,16 @@ function patch(rec, turn) {
 
 function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
-  $('#topstatus').innerHTML = S.run ? '<span class="live">● debating</span>' : '';
+  $('#topstatus').innerHTML = S.run ? `<span class="live">● ${S.run.rec.kind === 'build' ? 'building' : 'debating'}</span>` : '';
   const main = $('#main');
   if (S.tab === 'settings') main.innerHTML = settingsHTML();
   else if (S.tab === 'history') main.innerHTML = historyHTML();
-  else main.innerHTML = S.current ? debateHTML(S.current) : setupHTML();
+  else main.innerHTML = S.current ? (S.current.kind === 'build' ? buildHTML(S.current) : debateHTML(S.current)) : setupHTML();
+  decorate();
   const ta = $('#question');
   if (ta) ta.value = S.draft;
+  const bq = $('#buildQ');
+  if (bq) bq.value = S.buildDraft || '';
   const fq = $('#followQ');
   if (fq) fq.value = S.followDraft || '';
 }
@@ -1163,13 +1686,18 @@ function setupHTML() {
       <p class="muted small">To start, add at least one free API key (two or more works best). It takes about 2 minutes per provider, and keys stay on this iPhone.</p>
       <button class="btn primary block" data-act="goSettings">Add free API keys</button></div>`;
   }
-  h += `<h1>New debate</h1>
-    <div class="card"><textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea></div>
+  const build = S.mode === 'build';
+  h += `<div class="seg" style="margin:14px 0 4px"><button data-mode="debate" class="${build ? '' : 'on'}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button></div>
+    <h1>${build ? 'New build' : 'New debate'}</h1>
+    <div class="card">${build
+      ? `<textarea id="question" placeholder="Describe your idea and what the team should produce…&#10;e.g. A website for my bakery with online pre-orders. Write a step-by-step build and deployment guide."></textarea>${buildPresetsHTML('question')}
+         <p class="small muted" style="margin:8px 0 0">The first seat writes a draft, each seat after it rewrites and improves the whole document, then everyone reviews it and the editor writes the final version.</p>`
+      : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}</div>
     <h2>At the table</h2><div class="card">`;
   if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
-    h += `<div class="seat" style="--c:${SEAT_COLORS[i]}"><span class="dot"></span><span class="lbl">Seat ${i + 1}</span>
+    h += `<div class="seat" style="--c:${SEAT_COLORS[i]}"><span class="dot"></span><span class="lbl">Seat ${'ABCD'[i]}</span>
       <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${prov(m.provider).short})` : 'Auto: (empty seat)')}</select></div>`;
   }
   h += `<div class="seat" style="--c:${MOD_COLOR}"><span class="dot"></span><span class="lbl">Moderator</span>
@@ -1177,7 +1705,7 @@ function setupHTML() {
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
     <h2>Options</h2><div class="card">
-      <div class="small muted" style="margin-bottom:6px">Rounds (1 = opening statements only)</div>
+      <div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : 'Rounds (1 = opening statements only)'}</div>
       <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
@@ -1187,8 +1715,8 @@ function setupHTML() {
       ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
-    <button id="startBtn" class="btn primary block" data-act="start"${S.run ? ' disabled' : ''}>Start debate</button>
-    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * st.rounds + 1 + (st.factCheck ? 1 : 0)} free requests · keep MAGI open while it runs</p>`;
+    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : 'Start debate'}</button>
+    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck ? 1 : 0)} free requests · keep MAGI open while it runs</p>`;
   return h;
 }
 
@@ -1197,7 +1725,7 @@ function bodyHTML(t) {
   const clean = stripThink(raw);
   if (!clean && t.status === 'streaming') return `<p class="muted">${/<think>/i.test(raw) ? 'thinking…' : '…'}</p>`;
   if (!clean && t.status === 'waiting') return '<p class="muted">Paused: waiting for your decision…</p>';
-  return md(clean);
+  return md(clean.replace(DOC_MARK, '\n---\n').replace(NOTES_MARK, '\n---\n').replace(/^\s*CHANGES:\s*$/mi, '**Changes:**'));
 }
 function statusHTML(t) {
   return { streaming: '<span class="pulse"></span>', waiting: '⏸ needs you', dropped: 'left', stopped: 'stopped', done: '' }[t.status] || '';
@@ -1216,6 +1744,17 @@ function turnHTML(t) {
     ${errorsHTML(t)}
     <div class="body${clampCls(t.id)}">${bodyHTML(t)}</div>${moreHTML(t.id)}</article>`;
 }
+function factCheckHTML(rec) {
+  const fc = rec.factcheck;
+  if (!fc) return '';
+  const st = fc.status === 'skipped' ? 'skipped' : statusHTML(fc);
+  return `<section class="verdict factcheck" data-turn="factcheck"><div class="vh">🔎 LIVE FACT-CHECK <span class="model">${esc(fc.modelName || '')} ${st}</span></div>
+      ${fc.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      ${errorsHTML(fc)}
+      <div class="body${clampCls('factcheck', 'tall')}">${fc.text || fc.status === 'streaming' ? bodyHTML(fc) : ''}</div>${fc.text ? moreHTML('factcheck') : ''}
+      ${fc.sources?.length ? `<details class="sources"><summary>Sources (${fc.sources.length})</summary><ol>${fc.sources.slice(0, 15).map(x => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></li>`).join('')}</ol></details>` : ''}
+    </section>`;
+}
 function debateHTML(rec) {
   const running = S.run && S.run.rec === rec;
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · ${rec.rounds} round${rec.rounds > 1 ? 's' : ''}${rec.autoReplace ? ' · auto-replace on' : ''}${rec.devil ? " · devil's advocate" : ''}</div>
@@ -1226,6 +1765,8 @@ function debateHTML(rec) {
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   const crowd = crowding(rec);
   if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less, so treat this verdict with caution.</div>`;
+  const kin = sameCompanyAsModerator(rec);
+  if (kin.length) h += `<div class="notice">⚠ The moderator is from the same company as ${esc(kin.join(' and '))} (no outside model was available). It was told not to favour ${kin.length > 1 ? 'them' : 'it'}.</div>`;
   const s = rec.summary;
   if (s) {
     h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
@@ -1233,28 +1774,29 @@ function debateHTML(rec) {
       ${errorsHTML(s)}
       <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
   }
-  const fc = rec.factcheck;
-  if (fc) {
-    const st = fc.status === 'skipped' ? 'skipped' : statusHTML(fc);
-    h += `<section class="verdict factcheck" data-turn="factcheck"><div class="vh">🔎 LIVE FACT-CHECK <span class="model">${esc(fc.modelName || '')} ${st}</span></div>
-      ${fc.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
-      ${errorsHTML(fc)}
-      <div class="body${clampCls('factcheck', 'tall')}">${fc.text || fc.status === 'streaming' ? bodyHTML(fc) : ''}</div>${fc.text ? moreHTML('factcheck') : ''}
-      ${fc.sources?.length ? `<details class="sources"><summary>Sources (${fc.sources.length})</summary><ol>${fc.sources.slice(0, 15).map(x => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></li>`).join('')}</ol></details>` : ''}
-    </section>`;
-  }
+  h += factCheckHTML(rec);
   const actions = [];
   if (!running) {
     if (!s || s.status !== 'done') {
       if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write summary now</button>`);
     }
-    if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn primary" data-act="followUp">↪ Follow-up</button>`);
+    if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) {
+      actions.push(`<button class="btn primary" data-act="buildOpen">🛠 Build</button>`);
+      actions.push(`<button class="btn" data-act="followUp">↪ Follow-up</button>`);
+    }
     actions.push(`<button class="btn" data-act="newDebate">New debate</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
   }
   if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  if (!running && S.buildDraft !== null) {
+    h += `<div class="card" id="buildCard"><div class="small muted" style="margin-bottom:6px">Give the panel a final instruction. They'll write it together: each seat rewrites the document in turn, then everyone reviews it and the editor finalizes it.</div>
+      <textarea id="buildQ" placeholder="e.g. Write a step-by-step deployment guide for this"></textarea>
+      ${buildPresetsHTML('buildQ')}
+      <div class="row" style="margin-top:10px"><button class="btn primary grow" id="buildBtn" data-act="buildStart">Start build</button><button class="btn" data-act="buildCancel">Cancel</button></div>
+      <p class="small muted" style="margin:8px 0 0">About ${rec.seats.length * (Math.max(1, rec.rounds - 1) + 1) + 1 + (S.settings.factCheck ? 1 : 0)} free requests · takes a few minutes · keep MAGI open</p></div>`;
+  }
   if (!running && S.followDraft !== null) {
     h += `<div class="card" id="followCard"><div class="small muted" style="margin-bottom:6px">Ask the same panel a follow-up. They'll see this debate's verdict and their final positions.</div>
       <textarea id="followQ" placeholder="e.g. What if I only keep the car for 3 years?"></textarea>
@@ -1273,8 +1815,8 @@ function historyHTML() {
   if (!S.history.length) return h + `<p class="muted">No debates yet. Your debates are saved on this iPhone only.</p>`;
   for (const d of S.history) {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
-    const fu = d.parentId ? '<span class="badge">follow-up</span>' : '';
-    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
+    const fu = d.kind === 'build' ? '<span class="badge">build</span>' : d.parentId ? '<span class="badge">follow-up</span>' : '';
+    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.kind === 'build' ? '🛠 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
       <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
   }
   h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
@@ -1433,14 +1975,14 @@ async function switchTab(tab) {
   window.scrollTo(0, 0);
 }
 function debateMarkdown(rec) {
-  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI debate_\n\n`;
+  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI ${rec.kind === 'build' ? 'build' : 'debate'}_\n\n`;
   if (rec.summary?.text) out += `## MAGI verdict (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
   if (rec.factcheck?.status === 'done') {
     out += `## Live fact-check (${rec.factcheck.modelName})\n\n${rec.factcheck.text}\n\n`;
     if (rec.factcheck.sources?.length) out += rec.factcheck.sources.map((x, i) => `${i + 1}. [${x.title}](${x.url})`).join('\n') + '\n\n';
   }
   for (const r of rec.feed) {
-    out += `---\n\n## Round ${r.n}: ${r.title}\n\n`;
+    out += `---\n\n## ${rec.kind === 'build' ? (r.kind === 'review' ? 'Review' : 'Lap ' + r.n) : 'Round ' + r.n}: ${r.title}\n\n`;
     for (const t of r.turns) {
       out += `### ${t.label}: ${t.modelName}\n\n`;
       for (const n of t.notes) out += `> ${n}\n\n`;
@@ -1530,7 +2072,7 @@ document.addEventListener('click', async e => {
     let d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
     if (!d) { await loadHistory(); d = S.history.find(x => x.id === open.dataset.open); }
     if (!d) return toast('That debate was deleted');
-    if (d) { S.current = d; S.followDraft = null; S.open.clear(); S.tab = 'debate'; render(); window.scrollTo(0, 0); }
+    if (d) { S.current = d; S.followDraft = null; S.buildDraft = null; S.checklist = false; S.open.clear(); S.tab = 'debate'; render(); window.scrollTo(0, 0); }
     return;
   }
   const test = t.closest('[data-test]');
@@ -1567,26 +2109,48 @@ document.addEventListener('click', async e => {
   }
   const ct = t.closest('[data-ctest]');
   if (ct) return testCustom(customOf(ct.dataset.ctest), ct);
+  if (t.closest('[data-copycode]')) { const pre = t.closest('pre'); return copyText(pre.querySelector('code')?.textContent || '', 'Code copied'); }
+  const mode = t.closest('[data-mode]');
+  if (mode) { S.mode = mode.dataset.mode; return render(); }
+  const bp = t.closest('[data-bpreset]');
+  if (bp) {
+    const ta = $('#' + bp.dataset.for); if (!ta) return;
+    const add = BUILD_PRESETS[Number(bp.dataset.bpreset)][1];
+    ta.value = ta.value.trim() ? ta.value.trim() + '\n\n' + add : add;
+    if (bp.dataset.for === 'buildQ') S.buildDraft = ta.value; else S.draft = ta.value;
+    return ta.focus();
+  }
   const act = t.closest('[data-act]')?.dataset.act;
   if (!act) return;
+  const cur = S.current;
+  if (act === 'buildNew') return startBuild(null);
+  if (act === 'buildOpen') { S.buildDraft = ''; S.followDraft = null; render(); $('#buildCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  if (act === 'buildCancel') { S.buildDraft = null; return render(); }
+  if (act === 'buildStart') return startBuild(cur);
+  if (act === 'finishBuild') return finishBuildNow(cur);
+  if (act === 'bCopy') return copyText(buildMarkdown(cur), 'Guide copied');
+  if (act === 'bShare') return buildShare(cur);
+  if (act === 'bChecklist') { S.checklist = !S.checklist; return render(); }
+  if (act === 'bZip') return downloadFiles(cur);
+  if (act === 'bPrompt') return copyText(buildPrompt(cur), 'Build prompt copied: paste it into your coding AI');
   if (act === 'addCustom') return customForm(null);
   if (act === 'unbench') { S.catalog.bad = {}; saveCatalog(); toast('All models are available to Auto again'); return render(); }
   if (act === 'start') return startDebate();
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
   if (act === 'viewRun') { S.current = S.run.rec; return render(); }
-  if (act === 'newDebate') { S.current = null; S.followDraft = null; S.open.clear(); render(); return window.scrollTo(0, 0); }
-  if (act === 'followUp') { S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
+  if (act === 'newDebate') { S.current = null; S.followDraft = null; S.buildDraft = null; S.checklist = false; S.open.clear(); render(); return window.scrollTo(0, 0); }
+  if (act === 'followUp') { S.buildDraft = null; S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
   if (act === 'toggleAll') {
     if (S.open.size) S.open.clear();
-    else { const r = S.current; ['summary', 'factcheck', ...r.feed.flatMap(x => x.turns.map(t => t.id))].forEach(id => S.open.add(id)); }
+    else { const r = S.current; ['summary', 'factcheck', 'notes', ...r.feed.flatMap(x => x.turns.map(t => t.id))].forEach(id => S.open.add(id)); }
     return render();
   }
   if (act === 'followCancel') { S.followDraft = null; return render(); }
   if (act === 'followStart') return startFollowUp(S.current);
-  if (act === 'reask') { S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'reask') { S.mode = S.current.kind === 'build' ? 'build' : 'debate'; S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
   if (act === 'summarize') return summarizeNow(S.current);
-  if (act === 'share') return shareDebate(S.current);
+  if (act === 'share') return S.current.kind === 'build' ? buildShare(S.current) : shareDebate(S.current);
   if (act === 'refreshModels') {
     toast('Checking which models are free…');
     await refreshCatalog(); render();
@@ -1602,10 +2166,17 @@ document.addEventListener('click', async e => {
 document.addEventListener('input', e => {
   if (e.target.id === 'question') S.draft = e.target.value;
   if (e.target.id === 'followQ') S.followDraft = e.target.value;
+  if (e.target.id === 'buildQ') S.buildDraft = e.target.value;
 });
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.dataset.set) { S.settings[t.dataset.set] = t.checked; saveSettings(); return render(); }
+  if (t.dataset.chk !== undefined && S.current) {
+    S.current.checks = S.current.checks || {};
+    S.current.checks[t.dataset.chk] = t.checked;
+    DB.put(S.current).catch(() => {});
+    return render();
+  }
   if (t.dataset.seat !== undefined) {
     if (t.dataset.seat === 'M') S.settings.moderator = t.value; else S.settings.seats[Number(t.dataset.seat)] = t.value;
     saveSettings(); return render();

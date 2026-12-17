@@ -21,6 +21,15 @@ Type a question or scenario. Four free AI models from different companies argue 
 
 Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
 
+## Build track
+Turn a debate (🛠 **Build** under the verdict) or a fresh idea (the **Build** tab on the start screen) into one practical document, such as a deployment guide, project plan, checklist or starter code:
+1. The seat the debate's verdict backed writes the first draft.
+2. Each seat in turn rewrites and improves the **whole** document (rounds − 1 laps around the table). With devil's advocate on, one seat is the **red team** and hunts for what would break.
+3. Everyone reviews the final draft at once: blockers, fixes and a score out of 10.
+4. Optional live fact-check of the draft, then the editor (moderator) applies the fixes and writes the final version with open issues and a confidence rating.
+
+Getting it out: **Copy**, a Copy button on every code block, **Share / PDF** (Markdown file, text or print to PDF), **Checklist** (tick off steps; progress is saved), **Files** (a .zip of every `File:` block) and **Build prompt** (the plan wrapped as a ready-to-paste prompt for a coding AI).
+
 ## Free models only
 MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
 
