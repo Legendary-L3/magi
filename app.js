@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.22';
+const APP_VERSION = '1.23';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -197,6 +197,7 @@ const S = {
   history: [],
   lastHidden: 0,
   modalResolve: null,
+  turnCtrls: new Map(), // turn id → AbortController, for the Skip button
 };
 
 // ---------------------------------------------------------------- model catalog
@@ -577,7 +578,10 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
         const delta = j.choices?.[0]?.delta || {};
         const d = delta.content;
         if (d) { full += d; onDelta(d); bump(); }
-        else if (delta.reasoning || delta.reasoning_content) bump(); // still thinking: that counts as progress
+        else if (delta.reasoning || delta.reasoning_content) {
+          opts.onThinking?.();
+          if (!full && Date.now() - startedAt < 150000) bump(); // thinking counts as progress, but not forever
+        }
       }
     }
     if (timedOut) throw new Error(timedOut);
@@ -986,8 +990,18 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
     try {
       const msgs = buildMsgs();
       if (turn.nudge) { const last = msgs[msgs.length - 1]; msgs[msgs.length - 1] = { ...last, content: last.content + '\n\n' + turn.nudge }; }
-      const full = await chat(target, msgs, d => { turn.text += d; patch(rec, turn); }, S.run.ctrl.signal,
-        { lowThinking: rec.compact && target.idx !== 'M', ...opts });
+      const tctrl = new AbortController();
+      const runSig = S.run.ctrl.signal, link = () => tctrl.abort();
+      runSig.addEventListener('abort', link);
+      S.turnCtrls.set(turn.id, tctrl); turn.thinking = false;
+      let full;
+      try {
+        full = await chat(target, msgs, d => { turn.text += d; patch(rec, turn); }, tctrl.signal, {
+          lowThinking: rec.compact && target.idx !== 'M',
+          onThinking: () => { if (!turn.thinking) { turn.thinking = true; patch(rec, turn); } },
+          ...opts,
+        });
+      } finally { runSig.removeEventListener('abort', link); S.turnCtrls.delete(turn.id); }
       const clean = stripThink(full);
       if (!clean) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
       // A reply that misses the brief (e.g. repeats itself word for word) gets one second chance with a clear instruction.
@@ -998,6 +1012,14 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       return true;
     } catch (err) {
       if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
+      if (turn.skipped) {
+        // You tapped Skip: this seat sits out this turn only (the editor/moderator is set aside so "write now" picks another).
+        turn.status = 'dropped'; turn.text = '';
+        turn.notes.push(`Skipped by you: ${target.name} was taking too long.`);
+        if (target.idx === 'M') { rec.failedRefs.push(target.ref); target.status = 'dropped'; }
+        refresh(rec); DB.put(rec).catch(() => {});
+        return false;
+      }
       const f = classify(err);
       rec.providerFails = rec.providerFails || {};
       // Usage limits at OpenRouter and Mistral apply to the whole account, so one limit rules out the provider.
@@ -1023,7 +1045,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       turn.status = 'waiting'; refresh(rec);
       let d;
       if (rec.autoReplace) {
-        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target)))[0] : null;
+        // Only well-known models are brought in automatically; obscure ones tend to hang or fail.
+        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target))).filter(m => m.score >= 60)[0] : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
       } else {
         d = await askUser(rec, target, where, f);
@@ -1044,7 +1067,7 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       }
       const msg = target.idx === 'M'
         ? `${target.name} ${f.label}. Summary skipped${d.auto ? ' (no free replacement available)' : ''}.`
-        : `${target.name} ${f.label}. Left the debate${d.auto ? (rec.diverse !== false && candidatesFor(rec, target).length ? ' (the only free replacements were from companies already at the table)' : ' (no free replacement available)') : ''}; the remaining models continue.`;
+        : `${target.name} ${f.label}. Left ${rec.kind === 'build' ? 'the team' : 'the debate'}${d.auto ? autoDropReason(rec, target) : ''}; the remaining models continue.`;
       turn.notes.push(msg);
       rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
       target.status = 'dropped'; turn.status = 'dropped';
@@ -1054,6 +1077,13 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
   }
 }
 
+function autoDropReason(rec, target) {
+  const all = candidatesFor(rec, target);
+  if (!all.length) return ' (no free replacement available)';
+  const pool = rec.diverse === false ? all : all.filter(m => !m.dupOf);
+  if (pool.length) return ' (the only free replacements were little-known models that often fail or hang)';
+  return ' (the only free replacements were from companies already at the table)';
+}
 /** Share of 4-word phrases two texts have in common (0–1). */
 function similarity(a, b) {
   const grams = t => {
@@ -1513,7 +1543,7 @@ function buildHTML(rec) {
         <div class="body${clampCls('notes', 'tall')}">${md(rec.finalNotes || '')}</div>${rec.finalNotes ? moreHTML('notes') : ''}</section>`;
     }
   } else if (s) {
-    h += `<section class="verdict" data-turn="summary"><div class="vh">🛠 FINAL BUILD <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
+    h += `<section class="verdict" data-turn="summary"><div class="vh">🛠 FINAL BUILD <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span>${s.status === 'streaming' && S.run ? `<button class="btn sm skip" data-skip="summary">⏭ Skip</button>` : ''}</div>
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}${errorsHTML(s)}
       <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
   }
@@ -1563,11 +1593,12 @@ function showFailureModal(rec, target, where, f) {
   return new Promise(resolve => {
     const isMod = target.idx === 'M';
     const all = candidatesFor(rec, target);
-    const cands = [...all.filter(m => !m.dupOf), ...all.filter(m => m.dupOf)];
+    const known = m => m.score >= 60;
+    const cands = [...all.filter(m => !m.dupOf && known(m)), ...all.filter(m => m.dupOf && known(m)), ...all.filter(m => !known(m))];
     const left = rec.seats.filter(s => s.status === 'active' && s !== target).length;
     document.title = '⚠ MAGI needs you';
     try { navigator.vibrate?.(200); } catch {}
-    const opts = cands.map((m, i) => `<option value="${i}">${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${m.dupOf ? ` same company as ${esc(m.dupOf)}` : i === 0 ? ' (suggested)' : ''}</option>`).join('');
+    const opts = cands.map((m, i) => `<option value="${i}">${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${m.dupOf ? ` same company as ${esc(m.dupOf)}` : !known(m) ? ' (little-known model)' : i === 0 ? ' (suggested)' : ''}</option>`).join('');
     const noDiverse = cands.length && cands.every(m => m.dupOf);
     const el = $('#modal');
     el.innerHTML = `<div class="sheet">
@@ -1723,7 +1754,7 @@ function setupHTML() {
 function bodyHTML(t) {
   const raw = t.text || '';
   const clean = stripThink(raw);
-  if (!clean && t.status === 'streaming') return `<p class="muted">${/<think>/i.test(raw) ? 'thinking…' : '…'}</p>`;
+  if (!clean && t.status === 'streaming') return `<p class="muted">${t.thinking || /<think>/i.test(raw) ? 'thinking…' : 'waiting for a reply…'}</p>`;
   if (!clean && t.status === 'waiting') return '<p class="muted">Paused: waiting for your decision…</p>';
   return md(clean.replace(DOC_MARK, '\n---\n').replace(NOTES_MARK, '\n---\n').replace(/^\s*CHANGES:\s*$/mi, '**Changes:**'));
 }
@@ -1739,7 +1770,7 @@ const clampCls = (id, size = '') => S.open.has(id) ? ' open' : ` clamp ${size}`;
 const moreHTML = id => `<div class="more" data-toggle="${id}">${S.open.has(id) ? 'Show less ▴' : 'Show more ▾'}</div>`;
 function turnHTML(t) {
   return `<article class="turn ${t.status}" data-turn="${t.id}" style="--c:${t.color}">
-    <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(prov(t.provider).short || '') : ''}</span><span class="st">${statusHTML(t)}</span></header>
+    <header><span class="dot"></span><b>${esc(t.label)}</b><span class="model">${esc(t.modelName || '')}${t.provider ? ' · ' + esc(prov(t.provider).short || '') : ''}</span><span class="st">${statusHTML(t)}</span>${t.status === 'streaming' && S.run ? `<button class="btn sm skip" data-skip="${t.id}">⏭ Skip</button>` : ''}</header>
     ${t.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
     ${errorsHTML(t)}
     <div class="body${clampCls(t.id)}">${bodyHTML(t)}</div>${moreHTML(t.id)}</article>`;
@@ -1769,7 +1800,7 @@ function debateHTML(rec) {
   if (kin.length) h += `<div class="notice">⚠ The moderator is from the same company as ${esc(kin.join(' and '))} (no outside model was available). It was told not to favour ${kin.length > 1 ? 'them' : 'it'}.</div>`;
   const s = rec.summary;
   if (s) {
-    h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
+    h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span>${s.status === 'streaming' && S.run ? `<button class="btn sm skip" data-skip="summary">⏭ Skip</button>` : ''}</div>
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
       ${errorsHTML(s)}
       <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
@@ -2109,6 +2140,14 @@ document.addEventListener('click', async e => {
   }
   const ct = t.closest('[data-ctest]');
   if (ct) return testCustom(customOf(ct.dataset.ctest), ct);
+  const sk = t.closest('[data-skip]');
+  if (sk) {
+    const c = S.turnCtrls.get(sk.dataset.skip);
+    const rec = S.run?.rec;
+    const turn = rec && (sk.dataset.skip === 'summary' ? rec.summary : rec.feed.flatMap(r => r.turns).find(x => x.id === sk.dataset.skip));
+    if (c && turn) { turn.skipped = true; c.abort(); toast('Skipped'); } else toast('It just finished');
+    return;
+  }
   if (t.closest('[data-copycode]')) { const pre = t.closest('pre'); return copyText(pre.querySelector('code')?.textContent || '', 'Code copied'); }
   const mode = t.closest('[data-mode]');
   if (mode) { S.mode = mode.dataset.mode; return render(); }
