@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.32';
+const APP_VERSION = '1.33';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -203,6 +203,9 @@ const S = {
   cAspect: 'square', // Create: shape
   cQuality: 'best',  // Create: 'best' (drafts + final) or 'fast' (drafts only)
   cRefs: [],         // Create: reference pictures (small data URLs)
+  cPersona: null,    // Create: id of the persona in the picture
+  personas: [],      // saved personas (👤)
+  capOpts: null,     // last caption settings
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -311,7 +314,7 @@ async function fetchProviderModels(p) {
       const pr = m.pricing || {};
       const free = Number(pr.prompt) === 0 && Number(pr.completion) === 0 && Number(pr.request || 0) === 0;
       const out = m.architecture?.output_modalities || ['text'];
-      return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
+      return free && out.includes('text') && !out.includes('image') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
     }).map(m => ({ ...mkModel(p, m.id, m.name), vision: (m.architecture?.input_modalities || []).includes('image') }));
   }
   if (p === 'github') {
@@ -1085,7 +1088,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       }
       turn.status = 'waiting'; refresh(rec);
       let d;
-      if (rec.autoReplace) {
+      if (opts.noReplace) d = { action: 'drop', auto: true }; // a seat chosen on purpose (e.g. Unfiltered) is never swapped for another model
+      else if (rec.autoReplace) {
         // Only well-known models are brought in automatically; obscure ones tend to hang or fail.
         const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target))).filter(m => m.score >= 60)[0] : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
@@ -1106,7 +1110,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         rec.rosterLog.push(`${n ? where : 'Summary'}: ${target.label}: ${msg}`);
         continue;
       }
-      const msg = target.idx === 'M'
+      const msg = opts.noReplace ? `${target.name} ${f.label}. It wasn't swapped for another model, because you chose it on purpose.`
+        : target.idx === 'M'
         ? `${target.name} ${f.label}. Summary skipped${d.auto ? ' (no free replacement available)' : ''}.`
         : `${target.name} ${f.label}. Left ${rec.kind === 'build' ? 'the team' : 'the debate'}${d.auto ? autoDropReason(rec, target) : ''}; the remaining models continue.`;
       turn.notes.push(msg);
@@ -1466,7 +1471,7 @@ function makeZip(files) {
   const enc = new TextEncoder(), parts = [], central = [];
   let off = 0;
   for (const f of files) {
-    const name = enc.encode(f.path), data = enc.encode(f.text), crc = crc32(data);
+    const name = enc.encode(f.path), data = f.b64 ? bytesOfB64(f.b64) : enc.encode(f.text), crc = crc32(data);
     const h = new DataView(new ArrayBuffer(30));
     h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
     h.setUint16(10, 0, true); h.setUint16(12, 0x21, true); h.setUint32(14, crc, true); h.setUint32(18, data.length, true);
@@ -1547,7 +1552,7 @@ function buildShare(rec) {
   };
 }
 async function downloadFiles(rec) {
-  const files = filesOf(finalDocOf(rec));
+  const files = [...filesOf(finalDocOf(rec)), ...(rec.assets || []).map(a => ({ path: a.path, b64: a.b64 }))];
   if (!files.length) return toast('This build has no files');
   if (!files.some(f => f.path.toLowerCase() === 'guide.md')) files.push({ path: 'GUIDE.md', text: buildMarkdown(rec) });
   await shareFile(new File([makeZip(files)], slug(rec.question) + '.zip', { type: 'application/zip' }), 'MAGI build files');
@@ -1579,13 +1584,15 @@ function buildHTML(rec) {
         <button class="btn sm" data-act="bCopy">Copy</button>
         <button class="btn sm" data-act="bShare">Share / PDF</button>
         <button class="btn sm${S.checklist ? ' on' : ''}" data-act="bChecklist">☑ Checklist <span id="chkProg"></span></button>
-        ${files.length ? `<button class="btn sm" data-act="bZip">⬇ Files (${files.length})</button>` : ''}
+        ${files.length ? `<button class="btn sm" data-act="bZip">⬇ Files (${files.length + (rec.assets?.length || 0)})</button>` : ''}
         <button class="btn sm" data-act="bPrompt">🤖 Build prompt</button>
         <button class="btn sm" data-act="bGitHub">📤 Send to GitHub</button>
         ${(rec.sent || []).some(x => x.site) ? '<button class="btn sm" data-act="bValidate">🔎 Validate</button>' : ''}
+        ${!running && pictureRefs(rec).length ? `<button class="btn sm" data-act="bPics">🎨 Make missing pictures (${pictureRefs(rec).length})</button>` : ''}
       </div>
       ${(rec.sent || []).length ? `<div class="small muted" style="margin:4px 0">Sent to GitHub: ${rec.sent.map(x => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.repo)}${x.pr ? ' #' + x.pr : ''}</a>${x.site ? ` (<a href="${esc(x.site)}" target="_blank" rel="noopener">site</a>)` : ''}`).join(' · ')}</div>` : ''}
       <div class="body doc${S.checklist ? ' checklist' : ''}">${md(doc)}</div></section>`;
+    h += picturesHTML(rec);
     if (rec.finalNotes || scores.length) {
       h += `<section class="verdict" data-turn="notes"><div class="vh">◎ OPEN ISSUES & CONFIDENCE</div>
         ${scores.length ? `<p class="small muted">Reviewers' scores: ${scores.join(', ')} (average ${(scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)}/10)</p>` : ''}
@@ -1672,7 +1679,7 @@ async function ghRepos() {
 }
 /** What gets uploaded: the build's files, plus the guide as README.md (or GUIDE.md if the build has its own README). */
 function ghFiles(rec) {
-  const files = filesOf(finalDocOf(rec));
+  const files = [...filesOf(finalDocOf(rec)), ...(rec.assets || []).map(a => ({ path: a.path, b64: a.b64 }))];
   const hasReadme = files.some(f => f.path.toLowerCase() === 'readme.md');
   files.push({ path: hasReadme ? 'GUIDE.md' : 'README.md', text: buildMarkdown(rec) });
   return files;
@@ -1720,7 +1727,7 @@ async function sendToGitHub(rec, o, log) {
   const tree = await step(`Upload ${files.length} file${files.length > 1 ? 's' : ''} (${files.map(f => f.path).join(', ')})`, 'files', async () => {
     const items = [];
     for (const f of files) {
-      const b = await gh(`${R}/git/blobs`, { method: 'POST', body: { content: f.text, encoding: 'utf-8' } });
+      const b = await gh(`${R}/git/blobs`, { method: 'POST', body: f.b64 ? { content: f.b64, encoding: 'base64' } : { content: f.text, encoding: 'utf-8' } });
       items.push({ path: f.path, mode: '100644', type: 'blob', sha: b.sha });
     }
     return gh(`${R}/git/trees`, { method: 'POST', body: { base_tree: baseTree, tree: items } });
@@ -2339,7 +2346,7 @@ function validateContext(parent) {
 function fixItText(rec) {
   return rec.presence
     ? "Using MAGI's report, write an improved version of this profile: 3 bio options, a profile photo and banner direction, pinned post ideas, what the link in bio should point to, and a 2-week content plan. Fix every problem in the report."
-    : "Fix the problems in MAGI's report for this page. Apply the Top 5 fixes and every High or Medium security fix that can be made in the files. Keep the design, content and links that already work. Output every changed file complete (File: path, then the code block), and list anything I must do myself outside the files (GitHub, DNS or account settings).";
+    : "Fix the problems in MAGI's report for this page. Apply the Top 5 fixes and every High or Medium security fix that can be made in the files. Keep the design, content and links that already work. Output every changed file complete (File: path, then the code block), and list anything I must do myself outside the files (GitHub, DNS or account settings). If pictures are missing (sharing picture, icons), point the tags at simple file names such as og-image.jpg, favicon.ico and apple-touch-icon.png: MAGI can draw those files afterwards.";
 }
 
 // ---- screens
@@ -2550,7 +2557,7 @@ async function renderImage(rec, img, refs = []) {
 }
 
 // ---- prompts
-function createSys(rec, role) {
+function createSys(rec, role, at = 0) {
   const p = PURPOSES.find(x => x[0] === rec.purpose) || PURPOSES[PURPOSES.length - 1];
   const [w, h, shape] = ASPECTS[rec.aspect];
   return [
@@ -2561,7 +2568,7 @@ function createSys(rec, role) {
     rec.purpose === 'logo' || rec.purpose === 'icon'
       ? 'This is a logo or icon: ask for a single bold, simple symbol, centred, flat or minimal, on a plain background, recognisable at small sizes. NO letters or words in the image (the name is added afterwards as real text).'
       : 'Text in images is the weak spot of these models: avoid lettering unless the brief asks for specific words, and then use at most 3 short words, quoted exactly.',
-    rec.refs?.length ? `The person attached ${rec.refs.length} reference picture${rec.refs.length > 1 ? 's' : ''}. The image model will receive ${rec.refs.length > 1 ? 'them as "image 0" and "image 1"' : 'it as "image 0"'}, so prompts may refer to ${rec.refs.length > 1 ? 'them' : 'it'} that way (e.g. "in the style of image 0").` : '',
+    rec.persona ? personaRules(rec, at) : rec.refs?.length ? `The person attached ${rec.refs.length} reference picture${rec.refs.length > 1 ? 's' : ''}. The image model will receive ${rec.refs.length > 1 ? 'them as "image 0" and "image 1"' : 'it as "image 0"'}, so prompts may refer to ${rec.refs.length > 1 ? 'them' : 'it'} that way (e.g. "in the style of image 0").` : '',
   ].filter(Boolean).join('\n');
 }
 function conceptMessages(rec, seat) {
@@ -2588,20 +2595,22 @@ function parseConcepts(text) {
 }
 const draftsOf = rec => (rec.images || []).filter(i => i.kind === 'draft');
 function critiqueMessages(rec, seat, shots) {
-  const ds = draftsOf(rec).filter(d => d.status === 'done');
+  const ds = draftsOf(rec).filter(d => d.status === 'done').slice(0, rec.persona ? 4 : 9);
   const sys = createSys(rec, `You are ${seat.label}, judging draft images for the brief below, together with other AI models.`) +
     '\n- Judge only what you can actually see. If you cannot see the images, reply with exactly: CANNOT SEE';
   const list = ds.map((d, i) => `Draft ${i + 1}: "${d.title}" (made by ${d.modelName})`).join('\n');
   const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nThe drafts are attached in this order:\n${list}\n\n` +
+    (rec.persona ? `The FIRST attached picture is the saved reference of ${rec.persona.name}; the drafts follow it. A draft that does not clearly show the same person is a weak draft.\n` : '') +
     'Judge them for: fit to the brief and purpose, composition, how striking and memorable it is, mistakes (garbled text, extra fingers, warped faces or objects, artefacts), and whether it still works small (thumbnail / phone).\n' +
-    `Reply in Markdown:\n## Ranking\n(best first: "Draft N: one line why")\n## Fixes for the best one\n(bullets: exactly what to change in the final version)\n## Scores\n${ds.map((d, i) => `Draft ${i + 1}: N/10`).join('\n')}`;
+    `Reply in Markdown:\n## Ranking\n(best first: "Draft N: one line why")\n## Fixes for the best one\n(bullets: exactly what to change in the final version)\n## Scores\n${ds.map((d, i) => `Draft ${i + 1}: N/10`).join('\n')}` +
+    (rec.persona ? `\n## Same person?\n${ds.map((d, i) => `Draft ${i + 1}: N/10 match`).join('\n')}` : '');
   return [{ role: 'system', content: sys }, { role: 'user', content: [{ type: 'text', text: user }, ...shots.map(u => ({ type: 'image_url', image_url: { url: u } }))] }];
 }
 function finalPromptMessages(rec) {
   const ds = draftsOf(rec).filter(d => d.status === 'done');
   const crit = (rec.feed.find(r => r.kind === 'critique')?.turns || []).filter(t => t.status === 'done' && !/CANNOT SEE/i.test(t.text)).map(t => `### ${t.label}\n${t.text}`).join('\n\n');
-  const refNote = rec.refs?.length ? ` The person's reference picture${rec.refs.length > 1 ? 's are' : ' is'} sent as image 1${rec.refs.length > 1 ? ' and image 2' : ''}.` : '';
-  const sys = createSys(rec, 'You are the art director, writing the prompt for the FINAL, full-quality image.');
+  const refNote = rec.persona ? ` With a persona, always set REFERENCE: yes; ${rec.persona.name}'s saved reference follows as image 1${rec.refs.length > 1 ? ' onwards' : ''}.` : rec.refs?.length ? ` The person's reference picture${rec.refs.length > 1 ? 's are' : ' is'} sent as image 1${rec.refs.length > 1 ? ' and image 2' : ''}.` : '';
+  const sys = createSys(rec, 'You are the art director, writing the prompt for the FINAL, full-quality image.', 1);
   const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nTHE DRAFTS:\n${ds.map((d, i) => `Draft ${i + 1}: "${d.title}" (${d.modelName})\nPrompt: ${d.prompt}`).join('\n\n')}\n\n` +
     (crit ? `THE PANEL'S CRITIQUES:\n\n${crit}\n\n` : 'Nobody could look at the drafts, so choose from the prompts alone.\n\n') +
     'Choose the winning draft (follow the critiques: the best average ranking). Then write the final prompt that keeps what works and fixes what the critiques found. ' +
@@ -2622,7 +2631,8 @@ async function startCreate() {
   if (!relayURL()) { toast('Create needs your free relay. Add its address in Settings → Validate.', 5000); return switchTab('settings'); }
   if (S.settings.relayInfo && !S.settings.relayInfo.image) { toast('Your relay is not set up for images yet: see the guide, step 6. Then tap Check relay in Settings.', 7000); }
   if (!availableModels().length && !Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key first'); return switchTab('settings'); }
-  const cost = runCost(S.cAspect, S.cQuality, S.cRefs.length);
+  const persona = personaById(S.cPersona);
+  const cost = runCost(S.cAspect, S.cQuality, persona ? persona.refs.length : S.cRefs.length);
   if (unitsUsed() + cost > DAILY_UNITS && !confirm(`This run needs about ${cost.toLocaleString()} of today's free image allowance, and about ${Math.max(0, DAILY_UNITS - unitsUsed()).toLocaleString()} is left. Some pictures may fail until midnight UTC. Try anyway?`)) return;
   const btn = $('#startBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
@@ -2634,7 +2644,8 @@ async function startCreate() {
     return toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
   }
   const rec = {
-    id: uid(), createdAt: Date.now(), kind: 'create', question: q, purpose: S.cPurpose, aspect: S.cAspect, quality: S.cQuality, refs: [...S.cRefs],
+    id: uid(), createdAt: Date.now(), kind: 'create', question: q, purpose: S.cPurpose, aspect: S.cAspect, quality: S.cQuality,
+    refs: persona ? [...persona.refs] : [...S.cRefs], persona: persona ? { id: persona.id, name: persona.name, look: persona.look, voice: persona.voice } : null,
     rounds: 1, words: LENGTHS[S.settings.length] || 250, devil: false, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: S.settings.compact,
     seats, moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Art director', color: MOD_COLOR } : null,
     notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', images: [], pick: null,
@@ -2684,7 +2695,9 @@ async function runCreate(rec) {
     const ok = draftsOf(rec).filter(d => d.status === 'done');
     if (!ok.length) { rec.notices.push('No draft could be made: ' + (draftsOf(rec)[0]?.error || 'the image models failed') + '.'); return; }
     // 4. critique by the models that can see
-    const shots = await Promise.all(ok.map(d => shrinkImage(d.src, 512)));
+    // With a persona its reference goes first, and at most 4 drafts (some models take 5 pictures at most).
+    const judged = rec.persona ? ok.slice(0, 4) : ok;
+    const shots = [...(rec.persona && rec.refs?.length ? [rec.refs[0]] : []), ...await Promise.all(judged.map(d => shrinkImage(d.src, 512)))];
     let judges = seeingSeats(rec);
     if (!judges.length && rec.moderator && canSee(rec.moderator)) judges = [rec.moderator];
     if (judges.length) {
@@ -2703,7 +2716,7 @@ async function runCreate(rec) {
       if (await runTurn(rec, rec.moderator, t, () => finalPromptMessages(rec), 4, { temperature: 0.4 })) {
         const n = Number((t.text.match(/WINNER:\s*\**\s*(?:Draft\s*)?(\d)/i) || [])[1]);
         if (ok[n - 1]) winner = ok[n - 1];
-        useRef = !/REFERENCE:\s*\**\s*no/i.test(t.text);
+        useRef = !!rec.persona || !/REFERENCE:\s*\**\s*no/i.test(t.text);
         finalPrompt = ((t.text.split(/^\s*[*#]*\s*={3,}\s*FINAL PROMPT\s*={3,}\s*[*]*\s*$/im)[1] || '').split(NOTES_MARK)[0] || '').trim().slice(0, 1800);
       }
     }
@@ -2727,6 +2740,7 @@ async function runCreate(rec) {
         rec.pick = winner.id;
         t.notes.push('The checker preferred the draft, so the draft is shown as the result. The final is kept below.');
       }
+      if (rec.persona && !stopped()) await identityCheck(rec, rec.images.find(i => i.id === rec.pick), r5);
     }
   } catch (e) {
     console.error(e);
@@ -2762,7 +2776,7 @@ async function anotherVersion(rec) {
 
 // ---- screens
 function imageCardHTML(rec, i, big = false) {
-  const label = i.kind === 'final' ? i.title : `Draft ${draftsOf(rec).indexOf(i) + 1}: ${i.title}`;
+  const label = i.kind === 'draft' ? `Draft ${draftsOf(rec).indexOf(i) + 1}: ${i.title}` : i.title;
   const tag = [i.id === rec.pick ? '★ MAGI\'s pick' : '', i.winner ? 'winning draft' : ''].filter(Boolean).join(' · ');
   const body = i.status === 'done' ? `<img src="${i.src}" alt="${esc(label)}" data-zoom="${i.id}">`
     : i.status === 'failed' ? `<div class="imgph err">✗ ${esc(i.error || 'Failed')}</div>`
@@ -2770,19 +2784,22 @@ function imageCardHTML(rec, i, big = false) {
     : `<div class="imgph"><span class="pulse"></span> ${i.status === 'working' ? 'Drawing…' : 'Waiting…'}</div>`;
   return `<figure class="imgcard${big ? ' big' : ''}${S.open.has('img:' + i.id) ? ' open' : ''}">${body}
     <figcaption><b>${esc(label)}</b>${tag ? ` <span class="pick">${tag}</span>` : ''}<span class="small muted">${esc(i.modelName || IMG[i.model]?.name || '')}</span>
-    ${i.status === 'done' ? `<span class="row"><button class="btn sm" data-save="${i.id}">⬇ Save</button>${!big && i.id !== rec.pick ? `<button class="btn sm" data-pickimg="${i.id}">★ Use</button>` : ''}<button class="btn sm" data-prompt="${i.id}">Prompt</button></span>` : ''}</figcaption></figure>`;
+    ${i.drift ? `<span class="small err">⚠ may not look like ${esc(rec.persona?.name || 'the persona')}</span>` : i.match ? `<span class="small muted">Same person: ${i.match}/10</span>` : ''}
+    ${i.status === 'done' ? `<span class="row"><button class="btn sm" data-save="${i.id}">⬇ Save</button>${!big && i.id !== rec.pick ? `<button class="btn sm" data-pickimg="${i.id}">★ Use</button>` : ''}<button class="btn sm" data-editimg="${i.id}">✎ Edit</button><button class="btn sm" data-prompt="${i.id}">Prompt</button>${!rec.persona && big ? `<button class="btn sm" data-topersona="${i.id}">👤 Make persona</button>` : ''}</span>` : ''}</figcaption></figure>`;
 }
 function createHTML(rec) {
   const running = S.run && S.run.rec === rec;
   const p = PURPOSES.find(x => x[0] === rec.purpose);
   const pick = rec.images?.find(i => i.id === rec.pick);
-  const fin = rec.images?.filter(i => i.kind === 'final') || [];
+  const fin = rec.images?.filter(i => i.kind !== 'draft') || [];
   let h = '';
   if (pick && !running) h += `<section class="verdict"><div class="vh">🎨 RESULT</div>${imageCardHTML(rec, pick, true)}</section>`;
   else if (fin.length && running) h += `<section class="verdict"><div class="vh">🎨 FINAL</div>${fin.map(i => imageCardHTML(rec, i, true)).join('')}</section>`;
+  if (!running) h += captionsHTML(rec);
   h += `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🎨 create · ${esc(p ? p[1] : '')} · ${esc(ASPECTS[rec.aspect][2])} · ${rec.quality === 'best' ? 'best quality' : 'fast (drafts only)'}</div>
     <div class="q">${esc(rec.question)}</div>
     ${rec.refs?.length ? `<div class="refs">${rec.refs.map(u => `<img src="${u}" alt="reference">`).join('')}</div>` : ''}
+    ${rec.persona ? `<div class="small" style="margin:6px 0">👤 ${esc(rec.persona.name)}</div>` : ''}
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Art director: ${esc(rec.moderator.name)}${canSee(rec.moderator) ? ' 👁' : ''}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->';
@@ -2791,7 +2808,7 @@ function createHTML(rec) {
   if (others.length || (running && draftsOf(rec).length)) h += `<div class="round-h">${running && rec.stage === 'drafts' ? 'Drafting…' : 'All versions'}</div><div class="gallery">${(running ? draftsOf(rec) : others).map(i => imageCardHTML(rec, i)).join('')}</div>`;
   const actions = [];
   if (!running) {
-    if (pick) actions.push('<button class="btn primary" data-act="imgAgain">🔁 Another version</button>');
+    if (pick) actions.push('<button class="btn primary" data-act="imgAgain">🔁 Another version</button>', '<button class="btn" data-act="captions">✍️ Captions</button>');
     actions.push('<button class="btn" data-act="share">Share notes</button>');
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push('<button class="btn" data-act="reask">Create again</button>');
@@ -2806,7 +2823,8 @@ function createHTML(rec) {
   return h;
 }
 function createSetupHTML() {
-  const used = unitsUsed(), cost = runCost(S.cAspect, S.cQuality, S.cRefs.length);
+  const persona = personaById(S.cPersona);
+  const used = unitsUsed(), cost = runCost(S.cAspect, S.cQuality, persona ? persona.refs.length : S.cRefs.length);
   let h = `<div class="card">
     <textarea id="question" placeholder="Describe the picture you want…&#10;e.g. A logo symbol for my sourdough bakery 'Sweet Crumbs': warm, hand-made feel, wheat and a rising sun"></textarea>
     <div class="small muted" style="margin:10px 0 6px">What is it for?</div>
@@ -2815,14 +2833,535 @@ function createSetupHTML() {
     <div class="seg">${Object.entries(ASPECTS).map(([k, a]) => `<button data-caspect="${k}" class="${S.cAspect === k ? 'on' : ''}">${a[2]}</button>`).join('')}</div>
     <div class="small muted" style="margin:12px 0 6px">Quality</div>
     <div class="seg"><button data-cquality="best" class="${S.cQuality === 'best' ? 'on' : ''}">Best (drafts + final)</button><button data-cquality="fast" class="${S.cQuality === 'fast' ? 'on' : ''}">Fast (drafts only)</button></div>
-    <div class="small muted" style="margin:12px 0 6px">Reference pictures (optional, up to 2): a style, a product, a face, an old logo…</div>
+    ${personaPickerHTML()}
+    ${persona ? `<p class="small muted" style="margin:8px 0 0">Every picture shows <b>${esc(persona.name)}</b>, using ${persona.refs.length} saved reference picture${persona.refs.length > 1 ? 's' : ''}. Kept platform-safe (clothed; swimwear and fitness wear are fine).</p>` : `<div class="small muted" style="margin:12px 0 6px">Reference pictures (optional, up to 2): a style, a product, an old logo…</div>
     <div class="refs">${S.cRefs.map((u, i) => `<span class="refwrap"><img src="${u}" alt="reference"><button class="refx" data-refx="${i}">×</button></span>`).join('')}
-      ${S.cRefs.length < 2 ? '<label class="btn sm">＋ Add picture<input type="file" id="cRef" accept="image/*" hidden></label>' : ''}</div>
+      ${S.cRefs.length < 2 ? '<label class="btn sm">＋ Add picture<input type="file" id="cRef" accept="image/*" hidden></label>' : ''}</div>`}
   </div>`;
   if (!relayURL()) h += `<div class="card warn"><b>Create needs your relay.</b> The same free Cloudflare Worker draws the pictures with Cloudflare's free image models. <button class="btn sm" data-act="goSettings">Set it up</button></div>`;
   else if (S.settings.relayInfo && !S.settings.relayInfo.image) h += `<div class="card warn"><b>Your relay can't make images yet.</b> Paste in the new relay code and add the Workers AI binding (guide step 6), then tap Check relay in Settings. <a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Guide ↗</a></div>`;
   h += `<p class="small muted" style="margin:6px 2px 0">Every seat proposes a concept, the art director shortlists 3, a fast model drafts them, the models that can see judge the drafts, and the best model renders the winner at full quality. This run uses about ${cost.toLocaleString()} of your ${DAILY_UNITS.toLocaleString()} free image units today (${Math.max(0, DAILY_UNITS - used).toLocaleString()} left, resets at midnight UTC).</p>`;
   return h;
+}
+
+// ---------------------------------------------------------------- personas (👤)
+// A made-up adult character with saved reference pictures, so every picture keeps the same face and body.
+// Personas are stored on this iPhone with the debates (kind 'persona') and hidden from History.
+const personaById = id => S.personas.find(p => p.id === id) || null;
+const UNFILTERED = /dolphin|venice|uncensored|abliterat/i;
+const unfilteredModel = () => availableModels().filter(m => UNFILTERED.test(m.id + ' ' + (m.name || ''))).sort((a, b) => b.score - a.score)[0] || null;
+const artTurn = (seat, label) => ({ id: uid(), seatIdx: seat.idx, label: label || (seat.idx === 'M' ? 'Art director' : seat.label), color: seat.idx === 'M' ? MOD_COLOR : seat.color, text: '', status: 'streaming', notes: [] });
+
+/** Let the person frame a picture (drag the box, change its size). Resolves to a small JPEG, or null. */
+function cropImage(src) {
+  return new Promise(resolve => {
+    const el = $('#modal');
+    let shape = 'square';
+    el.innerHTML = `<div class="sheet"><h3>Frame the picture</h3>
+      <p class="small muted" style="margin:0 0 8px">Drag the box over the face or upper body. A clear, close face keeps the person most consistent.</p>
+      <div class="cropwrap"><img id="cropImg" src="${src}" alt=""><div id="cropBox" class="cropbox"></div></div>
+      <div class="small muted" style="margin:10px 0 4px">Box size</div><input type="range" id="cropSize" min="15" max="100" value="70" style="width:100%">
+      <div class="seg" style="margin:10px 0"><button data-shape="square" class="on">Square</button><button data-shape="portrait">Portrait</button><button data-shape="full">Whole picture</button></div>
+      <div class="row"><button class="btn primary grow" data-c="ok">Use this</button><button class="btn" data-c="cancel">Cancel</button></div></div>`;
+    el.classList.remove('hidden');
+    const img = $('#cropImg'), box = $('#cropBox'), size = $('#cropSize');
+    let x = 0, y = 0, w = 0, h = 0, drag = null;
+    const fit = () => {
+      const W = img.clientWidth, H = img.clientHeight, r = shape === 'portrait' ? 4 / 3 : 1;
+      if (shape === 'full') { w = W; h = H; } else { w = Math.min(W, H / r) * Number(size.value) / 100; h = w * r; }
+    };
+    const place = (nx, ny) => {
+      x = Math.max(0, Math.min(img.clientWidth - w, nx)); y = Math.max(0, Math.min(img.clientHeight - h, ny));
+      Object.assign(box.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+    };
+    const reshape = () => { const cx = x + w / 2, cy = y + h / 2; fit(); place(cx - w / 2, cy - h / 2); };
+    const init = () => { fit(); place((img.clientWidth - w) / 2, (img.clientHeight - h) / 4); };
+    if (img.complete && img.naturalWidth) init(); else img.onload = init;
+    box.addEventListener('pointerdown', e => { drag = { sx: e.clientX, sy: e.clientY, x, y }; box.setPointerCapture?.(e.pointerId); e.preventDefault(); });
+    box.addEventListener('pointermove', e => { if (drag) place(drag.x + e.clientX - drag.sx, drag.y + e.clientY - drag.sy); });
+    box.addEventListener('pointerup', () => { drag = null; });
+    size.addEventListener('input', reshape);
+    const done = v => { el.classList.add('hidden'); el.onclick = null; resolve(v); };
+    el.onclick = async e => {
+      const sh = e.target.closest('[data-shape]');
+      if (sh) {
+        shape = sh.dataset.shape;
+        el.querySelectorAll('[data-shape]').forEach(b => b.classList.toggle('on', b === sh));
+        size.disabled = shape === 'full'; reshape(); return;
+      }
+      const b = e.target.closest('[data-c]');
+      if (!b && e.target !== el) return;
+      if (!b || b.dataset.c === 'cancel') return done(null);
+      const k = img.naturalWidth / img.clientWidth;
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+      c.getContext('2d').drawImage(img, x * k, y * k, w * k, h * k, 0, 0, c.width, c.height);
+      try { done(await shrinkImage(c.toDataURL('image/jpeg', 0.92), 512)); } catch { done(null); }
+    };
+  });
+}
+
+function personaModal(draft) {
+  draft = draft || { id: uid(), kind: 'persona', createdAt: Date.now(), name: '', look: '', voice: '', refs: [], isNew: true };
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>${draft.isNew ? '👤 New persona' : '👤 Edit persona'}</h3>
+    <p class="small muted" style="margin:0 0 10px">A made-up adult character who keeps the same face and body in every picture. Use only pictures of this made-up character, never of a real person. The pictures stay on this iPhone, and are sent to Cloudflare's image model and the models that can see whenever you create with this persona.</p>
+    <div class="stack">
+    <label class="small muted">Name<input id="pName" type="text" value="${esc(draft.name)}" placeholder="e.g. Nova" autocomplete="off"></label>
+    <label class="small muted">Looks<textarea id="pLook" rows="3" placeholder="Age (adult), face, hair, eyes, skin tone, build, usual style. e.g. Late 20s woman, long wavy auburn hair, green eyes, freckles, athletic build, streetwear">${esc(draft.look)}</textarea></label>
+    <label class="small muted">Voice (for captions)<textarea id="pVoice" rows="2" placeholder="How they talk. e.g. Playful, confident, dry humour, a few emojis">${esc(draft.voice)}</textarea></label>
+    </div>
+    <div class="small muted" style="margin:12px 0 4px">Reference pictures (1–3, a clear face first)</div>
+    <div class="refs">${draft.refs.map((u, i) => `<span class="refwrap"><img src="${u}" alt=""><button class="refx" data-p="rm" data-i="${i}">×</button></span>`).join('')}
+      ${draft.refs.length < 3 ? '<label class="btn sm">＋ Add picture<input type="file" id="pRef" accept="image/*" hidden></label>' : ''}</div>
+    <div class="row" style="margin-top:16px"><button class="btn primary grow" data-p="save">Save</button>${draft.isNew ? '' : '<button class="btn danger" data-p="del">Delete</button>'}<button class="btn" data-p="cancel">Cancel</button></div></div>`;
+  el.classList.remove('hidden');
+  const grab = () => { draft.name = $('#pName').value.trim(); draft.look = $('#pLook').value.trim(); draft.voice = $('#pVoice').value.trim(); };
+  $('#pRef')?.addEventListener('change', async e => {
+    const f = e.target.files[0]; if (!f) return;
+    grab();
+    try { const c = await cropImage(await fileToDataURL(f)); if (c) draft.refs.push(c); } catch (er) { toast(er.message || 'Could not read that picture'); }
+    personaModal(draft);
+  });
+  el.onclick = async e => {
+    const b = e.target.closest('[data-p]');
+    if (!b && e.target !== el) return;
+    const a = b ? b.dataset.p : 'cancel';
+    if (a === 'rm') { grab(); draft.refs.splice(Number(b.dataset.i), 1); return personaModal(draft); }
+    if (a === 'cancel') { el.classList.add('hidden'); return; }
+    if (a === 'del') {
+      if (!confirm(`Delete ${draft.name || 'this persona'}? Pictures already made with it stay in History.`)) return;
+      await DB.del(draft.id);
+      S.personas = S.personas.filter(p => p.id !== draft.id);
+      if (S.cPersona === draft.id) S.cPersona = null;
+      el.classList.add('hidden'); toast('Persona deleted'); return render();
+    }
+    if (a === 'save') {
+      grab();
+      if (!draft.name) return toast('Give the persona a name');
+      if (!draft.refs.length) return toast('Add at least one reference picture');
+      const { isNew, ...p } = draft;
+      await DB.put(p);
+      S.personas = [p, ...S.personas.filter(x => x.id !== p.id)];
+      S.cPersona = p.id;
+      el.classList.add('hidden'); toast(`${p.name} saved`); render();
+    }
+  };
+}
+function personaPickerHTML() {
+  const sel = personaById(S.cPersona);
+  return `<div class="small muted" style="margin:12px 0 6px">Who's in it?</div>
+    <div class="row wrap"><button class="btn sm${!sel ? ' on' : ''}" data-cpersona="">Anyone / no one</button>
+    ${S.personas.map(p => `<button class="btn sm pchip${sel?.id === p.id ? ' on' : ''}" data-cpersona="${p.id}"><img src="${p.refs[0]}" alt="">${esc(p.name)}</button>`).join('')}
+    <button class="btn sm" data-act="personaNew">＋ New persona</button>${sel ? `<button class="btn sm" data-act="personaEdit">✎ Edit ${esc(sel.name)}</button>` : ''}</div>`;
+}
+/** A picture made with this persona: the art director, image and vision prompts all know who it is. */
+function personaRules(rec, at = 0) {
+  const p = rec.persona;
+  if (!p) return '';
+  const n = rec.refs?.length || 0;
+  return `THE PERSON: the picture shows ${p.name}, a made-up adult character${p.look ? ': ' + p.look : ''}. ` +
+    `${n > 1 ? `Images ${at}–${at + n - 1} are` : `Image ${at} is`} saved reference picture${n > 1 ? 's' : ''} of ${p.name}: every prompt must ask for "the same person as in image ${at}", and keep the face, hair, skin tone and build identical. ` +
+    'Keep it platform-safe: clothed (swimwear and fitness wear are fine), no nudity, nothing sexual.';
+}
+
+// ---- edit a picture
+const EDIT_IDEAS = [['New outfit', 'Change the outfit to '], ['New background', 'Change the background to '], ['New pose', 'Change the pose to '], ['Golden-hour light', 'Make the lighting warm golden-hour sunlight'], ['Clean background', 'Replace the background with a clean, simple one']];
+function editModal(rec, base) {
+  const el = $('#modal');
+  const nRefs = 1 + (rec.refs?.length || 0);
+  const cost = q => Math.round(unitsFor(q === 'best' ? 'flux-2-klein-9b' : 'flux-2-klein-4b', base.w, base.h, Math.min(4, nRefs)));
+  let q = 'fast';
+  el.innerHTML = `<div class="sheet"><h3>✎ Edit this picture</h3>
+    <img src="${base.src}" class="editprev" alt="">
+    <textarea id="eText" rows="3" placeholder="What should change? e.g. Put her in a black leather jacket on a rooftop at night"></textarea>
+    <div class="row wrap" style="margin:8px 0">${EDIT_IDEAS.map(([l], i) => `<button class="btn sm" data-e="idea" data-i="${i}">${esc(l)}</button>`).join('')}</div>
+    <div class="seg" style="margin:8px 0"><button data-e="q" data-q="fast" class="on">Fast (~${cost('fast')} units)</button><button data-e="q" data-q="best">Best (~${cost('best').toLocaleString()} units)</button></div>
+    <p class="small muted" style="margin:4px 0 10px">${rec.persona ? `${esc(rec.persona.name)} stays the same person: the saved reference pictures go along. ` : ''}${Math.max(0, DAILY_UNITS - unitsUsed()).toLocaleString()} free image units left today.</p>
+    <div class="row"><button class="btn primary grow" data-e="go">Make the edit</button><button class="btn" data-e="cancel">Cancel</button></div></div>`;
+  el.classList.remove('hidden');
+  el.onclick = e => {
+    const b = e.target.closest('[data-e]');
+    if (!b && e.target !== el) return;
+    const a = b ? b.dataset.e : 'cancel';
+    if (a === 'idea') { const ta = $('#eText'), t = EDIT_IDEAS[Number(b.dataset.i)][1]; ta.value = (ta.value.trim() ? ta.value.trim() + '. ' : '') + t; ta.focus(); return; }
+    if (a === 'q') { q = b.dataset.q; el.querySelectorAll('[data-e="q"]').forEach(x => x.classList.toggle('on', x === b)); return; }
+    if (a === 'cancel') { el.classList.add('hidden'); return; }
+    const text = $('#eText').value.trim();
+    if (!text) return toast('Say what should change');
+    el.classList.add('hidden');
+    editImage(rec, base, text, q);
+  };
+}
+function editMessages(rec, base, instruction) {
+  const p = rec.persona, n = rec.refs?.length || 0;
+  const sys = createSys(rec, 'You are the art director, turning a requested change into an instruction for an image-editing model.', 1);
+  const user = `The picture to change is sent to the image model as "image 0".${p ? ` ${n > 1 ? `Images 1–${n}` : 'Image 1'} ${n > 1 ? 'are' : 'is'} the saved reference of ${p.name}, who must stay exactly the same person.` : ''}\n` +
+    `Its current prompt was: ${base.prompt}\n\nTHE CHANGE THE PERSON ASKED FOR:\n"""\n${instruction}\n"""\n\n` +
+    `Write ONE instruction for the image model, 30–90 words. Start with "Edit image 0:", say exactly what changes, then what must stay the same (composition, ${p ? 'face, hair, skin tone, body, ' : ''}lighting and style) unless the change says otherwise. Reply with the instruction only.`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+function identityMessages(rec, seat, refShot, shot) {
+  const p = rec.persona;
+  const sys = `You are ${seat.label}, checking that a made-up character looks the same in a new picture. Judge only what you can see. If you cannot see the images, reply with exactly: CANNOT SEE`;
+  const user = `Two pictures are attached: first the saved reference of ${p.name}${p.look ? ` (${p.look})` : ''}, then a new picture. Is it clearly the same person (face shape, eyes, hair, skin tone, build)?\nReply in exactly this format:\nSAME PERSON: yes or no\nMATCH: N/10\nWhat differs: (one line, or "Nothing")`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: [{ type: 'text', text: user }, { type: 'image_url', image_url: { url: refShot } }, { type: 'image_url', image_url: { url: shot } }] }];
+}
+/** A model that can see checks the persona still looks like themselves. Adds a note to the turn and a flag to the picture. */
+async function identityCheck(rec, img, round) {
+  if (!rec.persona || !rec.refs?.length) return;
+  const checker = seeingSeats(rec).sort((a, b) => modelScore(b) - modelScore(a))[0] || (rec.moderator && canSee(rec.moderator) ? rec.moderator : null);
+  if (!checker) return;
+  const t = artTurn(checker); t.label += ' · same person?'; round.turns.push(t);
+  const shot = await shrinkImage(img.src, 512);
+  if (!await runTurn(rec, checker, t, () => identityMessages(rec, checker, rec.refs[0], shot), round.n, { temperature: 0.1 })) return;
+  if (/^\s*CANNOT SEE/i.test(t.text)) { t.notes.push("This model couldn't see the pictures."); return; }
+  img.match = Number((t.text.match(/MATCH:\s*\**\s*(\d+)/i) || [])[1]) || null;
+  if (/SAME PERSON:\s*\**\s*no/i.test(t.text)) { img.drift = true; t.notes.push(`⚠ This may not look like ${rec.persona.name}. Try Edit again, or use a closer face picture in the persona.`); }
+}
+async function editImage(rec, base, instruction, quality) {
+  if (S.run) return toast('Something is already running');
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true);
+  const img = { id: uid(), kind: 'edit', title: 'Edit: ' + instruction.slice(0, 48) + (instruction.length > 48 ? '…' : ''), instruction, prompt: '', model: quality === 'best' ? 'flux-2-klein-9b' : 'flux-2-klein-4b', w: base.w, h: base.h, seed: Math.floor(Math.random() * 1e9), status: 'waiting', from: base.id };
+  rec.images.push(img);
+  const round = { n: rec.feed.length + 1, kind: 'edit', title: img.title, turns: [] };
+  rec.feed.push(round);
+  window.scrollTo(0, 0); render();
+  try {
+    let prompt = '';
+    if (rec.moderator) {
+      const t = artTurn(rec.moderator); round.turns.push(t);
+      rec.moderator.status = 'active';
+      if (await runTurn(rec, rec.moderator, t, () => editMessages(rec, base, instruction), round.n, { temperature: 0.3 })) prompt = stripThink(t.text).replace(/^\s*(PROMPT|INSTRUCTION):\s*/i, '').replace(/^["“]|["”]$/g, '').trim();
+    }
+    if (S.run?.stopped) return;
+    if (!prompt) prompt = `Edit image 0: ${instruction}. Keep everything else exactly the same${rec.persona ? `, including the person's face, hair and body (the same person as image 1)` : ''}.`;
+    img.prompt = prompt.slice(0, 1800);
+    const refs = [await shrinkImage(base.src, 512), ...(rec.refs || [])].slice(0, 4);
+    if (await renderImage(rec, img, refs)) {
+      rec.pick = img.id;
+      if (!S.run?.stopped) await identityCheck(rec, img, round);
+      toast('Edit ready');
+    } else if (!S.run?.stopped) toast('Could not make the edit: ' + img.error, 6000);
+  } catch (e) { console.error(e); rec.notices.push('Unexpected error: ' + (e.message || e)); }
+  finally {
+    rec.status = 'done'; S.run = null; wakeLock(false);
+    await DB.put(rec); render();
+  }
+}
+/** Start a persona from a picture MAGI made: frame it, then fill in the details. */
+async function personaFromImage(img) {
+  const c = await cropImage(img.src);
+  if (!c) return;
+  personaModal({ id: uid(), kind: 'persona', createdAt: Date.now(), name: '', look: '', voice: '', refs: [c], isNew: true });
+}
+
+// ---------------------------------------------------------------- captions (✍️)
+const TONES = {
+  casual: ['Casual', 'Friendly, everyday and relatable.'],
+  flirty: ['Flirty', 'Playful and charming, light teasing, an emoji or two.'],
+  suggestive: ['Suggestive', 'Teasing and suggestive, with innuendo and double meanings, but no explicit sexual words.'],
+  unfiltered: ['Unfiltered', 'Bold and direct. Explicit wording is allowed.'],
+};
+const PLATFORMS = {
+  x: ['X', 'For X: at most 280 characters in total, including 1–3 relevant hashtags at the end.', 280],
+  bluesky: ['Bluesky', 'For Bluesky: at most 300 characters, conversational, 0–2 hashtags.', 300],
+};
+function captionModal(rec) {
+  const um = unfilteredModel();
+  const o = S.capOpts = { platform: 'x', tone: 'casual', note: '', ...(S.capOpts || {}) };
+  if (o.tone === 'unfiltered' && !um) o.tone = 'suggestive';
+  const el = $('#modal');
+  const draw = () => {
+    el.innerHTML = `<div class="sheet"><h3>✍️ Captions</h3>
+      <div class="small muted" style="margin:0 0 6px">For</div>
+      <div class="seg">${Object.entries(PLATFORMS).map(([k, [l]]) => `<button data-k="platform" data-v="${k}" class="${o.platform === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="small muted" style="margin:12px 0 6px">Tone</div>
+      <div class="seg">${Object.entries(TONES).filter(([k]) => k !== 'unfiltered' || um).map(([k, [l]]) => `<button data-k="tone" data-v="${k}" class="${o.tone === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <p class="small muted" style="margin:6px 0 0">${o.tone === 'unfiltered'
+        ? `Written only by <b>${esc(um.name)}</b>, an uncensored model on your free list. Use these only on posts with an adult-content label (Bluesky: the adult label; X: an account marked as sensitive media). Still never minors, real people or anything non-consensual.`
+        : esc(TONES[o.tone][1]) + (um ? '' : ' (An Unfiltered tone appears if an uncensored model, such as Dolphin or Venice, is on your free model list.)')}</p>
+      <label class="small muted" style="display:block;margin-top:12px">About this post (optional)<input id="capNote" type="text" value="${esc(o.note)}" placeholder="e.g. Monday motivation, new gym, beach day"></label>
+      <div class="row" style="margin-top:14px"><button class="btn primary grow" data-k="go">Write captions</button><button class="btn" data-k="cancel">Cancel</button></div></div>`;
+  };
+  draw(); el.classList.remove('hidden');
+  el.onclick = e => {
+    const b = e.target.closest('[data-k]');
+    if (!b && e.target !== el) return;
+    const k = b ? b.dataset.k : 'cancel';
+    o.note = $('#capNote')?.value.trim() || '';
+    if (k === 'platform' || k === 'tone') { o[k] = b.dataset.v; return draw(); }
+    if (k === 'cancel') { el.classList.add('hidden'); return; }
+    el.classList.add('hidden');
+    runCaptions(rec, { ...o }, o.tone === 'unfiltered' ? um : null);
+  };
+}
+function captionSys(rec, label, o) {
+  const p = rec.persona;
+  return [
+    `You are ${label}, writing social media captions for a picture.`,
+    p ? `The account belongs to ${p.name}, a made-up adult character (the account is clearly labelled as AI-generated). ${p.name}'s look: ${p.look || 'see the picture'}. Voice: ${p.voice || 'warm, confident, natural'}. Write in first person as ${p.name}.` : 'Write for the person posting the picture, in first person.',
+    PLATFORMS[o.platform][1],
+    'Tone: ' + TONES[o.tone][1],
+    'Sound like a real person, not an ad. Vary the openings. No quotation marks around the caption.',
+    o.tone === 'unfiltered'
+      ? 'This is an adult account whose posts carry an adult-content label. Hard rules: adults only, nothing that suggests anyone under 18, no real people, nothing non-consensual.'
+      : 'Keep it platform-safe: no explicit sexual words.',
+  ].join('\n');
+}
+function captionUser(rec, o, img, n) {
+  return `THE PICTURE: ${rec.question}${img?.prompt ? `\n(How it was drawn: ${img.prompt.slice(0, 400)})` : ''}${o.note ? `\nABOUT THIS POST: ${o.note}` : ''}\n\n` +
+    `Write ${n} different captions.\nReply in exactly this format:\n${Array.from({ length: n }, (_, i) => `=== CAPTION ${i + 1} ===\n(caption)`).join('\n')}`;
+}
+const parseCaptions = t => stripThink(t).split(/^\s*[*#]*\s*=+\s*CAPTION\s*\d+\s*=+\s*[*]*\s*$/im).slice(1).map(s => s.trim().replace(/^["“]|["”]$/g, '').trim()).filter(s => s.length > 2);
+async function runCaptions(rec, o, um) {
+  if (S.run) return toast('Something is already running');
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true);
+  const pic = rec.images?.find(i => i.id === rec.pick);
+  const round = { n: rec.feed.length + 1, kind: 'captions', title: `Captions · ${PLATFORMS[o.platform][0]} · ${TONES[o.tone][0]}`, turns: [] };
+  rec.feed.push(round); render();
+  let texts = [];
+  try {
+    const shot = pic?.src ? await shrinkImage(pic.src, 512) : null;
+    const msgs = (seat, label, n) => {
+      const user = captionUser(rec, o, pic, n);
+      return [{ role: 'system', content: captionSys(rec, label, o) }, { role: 'user', content: shot && canSee(seat) ? [{ type: 'text', text: user + '\n\n(The picture is attached.)' }, { type: 'image_url', image_url: { url: shot } }] : user }];
+    };
+    if (um) {
+      const seat = { ...seatFromModel(um, 0), idx: 'U', label: 'Unfiltered', status: 'active', color: '#e07a5f' };
+      const t = artTurn(seat, `Unfiltered · ${um.name}`); round.turns.push(t);
+      if (await runTurn(rec, seat, t, () => msgs(seat, 'a caption writer', 3), round.n, { temperature: 0.9, noReplace: true })) texts = parseCaptions(t.text);
+    } else {
+      const seats = rec.seats.filter(s => s.status === 'active');
+      await Promise.all(seats.map(seat => { const t = artTurn(seat); round.turns.push(t); return runTurn(rec, seat, t, () => msgs(seat, seat.label, 2), round.n, { temperature: 0.9 }); }));
+      const all = round.turns.filter(t => t.status === 'done').flatMap(t => parseCaptions(t.text));
+      if (S.run?.stopped) return;
+      if (rec.moderator && all.length > 1) {
+        const t = artTurn(rec.moderator, 'Editor'); round.turns.push(t);
+        const user = `THE PANEL'S CAPTIONS:\n\n${all.map((c, i) => `${i + 1}. ${c}`).join('\n\n')}\n\nPick the 3 best and most different. Fix anything that breaks the rules (length, tone, voice) and make each one sharper.\nReply in exactly this format:\n=== CAPTION 1 ===\n(caption)\n=== CAPTION 2 ===\n(caption)\n=== CAPTION 3 ===\n(caption)`;
+        if (await runTurn(rec, rec.moderator, t, () => [{ role: 'system', content: captionSys(rec, 'the editor', o) }, { role: 'user', content: user }], round.n, { temperature: 0.5 })) texts = parseCaptions(t.text);
+      }
+      if (!texts.length) texts = all.slice(0, 3);
+    }
+    if (texts.length) {
+      rec.captions = [{ id: uid(), at: Date.now(), platform: o.platform, tone: o.tone, texts: texts.slice(0, 3) }, ...(rec.captions || [])].slice(0, 6);
+      S.open.add('captions');
+    } else if (!S.run?.stopped) toast('No captions came back. Try again, or another tone.', 5000);
+  } catch (e) { console.error(e); rec.notices.push('Unexpected error: ' + (e.message || e)); }
+  finally {
+    rec.status = 'done'; S.run = null; wakeLock(false);
+    await DB.put(rec); render();
+    if (texts.length) $('.captions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+function captionsHTML(rec) {
+  if (!rec.captions?.length) return '';
+  return `<section class="verdict captions"><div class="vh">✍️ CAPTIONS</div>${rec.captions.slice(0, 3).map((set, si) => {
+    const max = PLATFORMS[set.platform][2];
+    return `<div class="small muted" style="margin:10px 0 4px">${PLATFORMS[set.platform][0]} · ${TONES[set.tone][0]}${si ? ' · earlier' : ''}</div>` + set.texts.map((t, i) => {
+      const n = [...t].length;
+      return `<div class="cap"><div class="captext">${esc(t)}</div><div class="row"><span class="small ${n > max ? 'err' : 'muted'}">${n}/${max}${n > max ? ' too long' : ''}</span><button class="btn sm" data-copycap="${si}:${i}">Copy</button></div></div>`;
+    }).join('');
+  }).join('')}</section>`;
+}
+
+// ---------------------------------------------------------------- pictures a build is missing (🎨)
+// Finds the icons, sharing picture and images the build's pages point to but that don't exist yet, draws them,
+// and adds them to the build's files (⬇ Files and Send to GitHub).
+const IMG_EXT = /\.(png|jpe?g|webp|ico|gif)$/i;
+const attrOf = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, 'i')) || [])[1];
+function pictureRefs(rec) {
+  const files = filesOf(finalDocOf(rec));
+  const have = new Set([...files.map(f => f.path.toLowerCase()), ...(rec.assets || []).map(a => a.path.toLowerCase()), ...(rec.inRepo || [])]);
+  const site = [...(rec.sent || [])].reverse().find(x => x.site)?.site;
+  const out = new Map();
+  const add = (dir, raw, role, extra = {}) => {
+    let p = String(raw || '').trim();
+    if (!p || /^(data:|mailto:|#|javascript:)/i.test(p)) return;
+    if (/^(https?:)?\/\//i.test(p)) { if (site && p.startsWith(site)) p = p.slice(site.length); else return; }
+    else if (!p.startsWith('/')) p = dir + p;
+    p = p.replace(/[?#].*$/, '').replace(/^\.?\/+/, '').replace(/(^|\/)\.\//g, '$1');
+    while (/[^/]+\/\.\.\//.test(p)) p = p.replace(/[^/]+\/\.\.\//, '');
+    p = p.replace(/\.\.\//g, '');
+    if (!IMG_EXT.test(p) || have.has(p.toLowerCase()) || out.has(p)) return;
+    out.set(p, { path: p, role, ...extra });
+  };
+  for (const f of files) {
+    const dir = f.path.includes('/') ? f.path.replace(/[^/]*$/, '') : '';
+    if (/\.html?$/i.test(f.path)) {
+      for (const [tag] of f.text.matchAll(/<link\b[^>]*>/gi)) if (/icon/i.test(attrOf(tag, 'rel') || '')) add(dir, attrOf(tag, 'href'), 'icon', { sizes: attrOf(tag, 'sizes') });
+      for (const [tag] of f.text.matchAll(/<meta\b[^>]*>/gi)) if (/^(og:image|twitter:image)(:src)?$/i.test(attrOf(tag, 'property') || attrOf(tag, 'name') || '')) add(dir, attrOf(tag, 'content'), 'social');
+      for (const [tag] of f.text.matchAll(/<img\b[^>]*>/gi)) add(dir, attrOf(tag, 'src'), 'image', { alt: attrOf(tag, 'alt') || '', w: Number(attrOf(tag, 'width')) || 0, h: Number(attrOf(tag, 'height')) || 0 });
+    }
+    if (/(manifest\.json|\.webmanifest)$/i.test(f.path)) {
+      try { for (const i of JSON.parse(f.text).icons || []) add(dir, i.src, 'icon', { sizes: i.sizes }); } catch {}
+    }
+  }
+  return [...out.values()];
+}
+/** Pixel size and file type for each missing picture. */
+function pictureSpec(r) {
+  const ext = (r.path.match(IMG_EXT) || [])[1].toLowerCase();
+  const mime = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', ico: 'image/x-icon', gif: 'image/png' }[ext];
+  if (r.role === 'icon' || /favicon|apple-touch|android-chrome|(^|\/)icon[-_.\d]/i.test(r.path)) {
+    const n = Number(((r.sizes || '').match(/(\d+)x\d+/) || r.path.match(/(\d{2,4})x\1/) || [])[1]) || (/apple-touch/i.test(r.path) ? 180 : ext === 'ico' ? 32 : 512);
+    return { ...r, role: 'icon', w: n, h: n, mime };
+  }
+  if (r.role === 'social') return { ...r, w: 1200, h: 630, mime };
+  const w = r.w || 1200, h = r.h || Math.round((r.w || 1200) * 2 / 3);
+  return { ...r, w, h, mime };
+}
+/** A drawing size FLUX accepts (multiples of 16, longest side about 1024–1344) with the same shape. */
+function drawSize(w, h) {
+  const k = Math.min(1344 / Math.max(w, h), 1920 / Math.max(w, h), Math.max(1, 1024 / Math.max(w, h)));
+  const r = v => Math.max(256, Math.min(1920, Math.round(v * k / 16) * 16));
+  return [r(w), r(h)];
+}
+function resizeTo(src, w, h, mime = 'image/png') {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => {
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
+      if (mime === 'image/jpeg') { g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); }
+      const k = Math.max(w / im.naturalWidth, h / im.naturalHeight), dw = im.naturalWidth * k, dh = im.naturalHeight * k;
+      g.drawImage(im, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      resolve(c.toDataURL(mime, 0.9));
+    };
+    im.onerror = () => reject(new Error('Could not resize the picture'));
+    im.src = src;
+  });
+}
+const b64Of = url => String(url).split(',')[1] || '';
+const bytesOfB64 = b => Uint8Array.from(atob(b), ch => ch.charCodeAt(0));
+/** A .ico file holding PNG pictures (16, 32 and 48 pixels). */
+async function makeIco(src) {
+  const pngs = await Promise.all([16, 32, 48].map(async n => bytesOfB64(b64Of(await resizeTo(src, n, n, 'image/png')))));
+  const head = new DataView(new ArrayBuffer(6 + 16 * pngs.length));
+  head.setUint16(2, 1, true); head.setUint16(4, pngs.length, true);
+  let off = head.byteLength;
+  pngs.forEach((p, i) => {
+    const o = 6 + 16 * i, n = [16, 32, 48][i];
+    head.setUint8(o, n); head.setUint8(o + 1, n); head.setUint16(o + 4, 1, true); head.setUint16(o + 6, 32, true);
+    head.setUint32(o + 8, p.length, true); head.setUint32(o + 12, off, true); off += p.length;
+  });
+  const all = new Uint8Array(off); all.set(new Uint8Array(head.buffer), 0);
+  let at = head.byteLength; for (const p of pngs) { all.set(p, at); at += p.length; }
+  let s = ''; for (let i = 0; i < all.length; i += 0x8000) s += String.fromCharCode(...all.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+async function repoPaths(repo) {
+  try {
+    const [o, r] = repo.split('/');
+    const info = await gh(`/repos/${o}/${r}`);
+    const tree = await gh(`/repos/${o}/${r}/git/trees/${encodeURIComponent(info.default_branch || 'main')}?recursive=1`);
+    return new Set((tree.tree || []).map(x => x.path.toLowerCase()));
+  } catch { return new Set(); }
+}
+function siteText(rec) {
+  const html = filesOf(finalDocOf(rec)).filter(f => /\.html?$/i.test(f.path)).map(f => f.text).join('\n');
+  if (!html) return '';
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const desc = doc.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+  return `Title: ${doc.title}\n${desc ? 'Description: ' + desc + '\n' : ''}Text: ${(doc.body?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 1200)}`;
+}
+function picturesMessages(rec, specs) {
+  const icon = specs.some(s => s.role === 'icon'), social = specs.some(s => s.role === 'social');
+  const imgs = specs.filter(s => s.role === 'image');
+  const sys = 'You are the art director for a website, writing prompts for an image model (FLUX). Describe concretely: subject, composition, style or medium, lighting, a palette of 2–4 named colours, background. ' +
+    'No negative phrasing. Avoid any lettering or words in the pictures (the model garbles text). All pictures for one site share one look.';
+  const need = [
+    icon && '- ICON: the site icon (favicon and home-screen icon). One bold, simple symbol, centred, flat colours, plain background, readable at 32 pixels, no letters.',
+    social && '- SOCIAL: the preview picture shown when the link is shared (wide, 1200×630). Eye-catching, the main subject centred with some space around it, no text.',
+    ...imgs.map(s => `- IMAGE ${s.path}: ${s.alt ? `alt text "${s.alt}", ` : ''}${s.w}×${s.h}.`),
+  ].filter(Boolean).join('\n');
+  const user = `THE SITE:\n${rec.question}\n\n${siteText(rec)}\n\nPICTURES NEEDED:\n${need}\n\nReply in exactly this format, one block per picture, nothing else:\n` +
+    [icon && '=== ICON ===\n(prompt, 30–80 words)', social && '=== SOCIAL ===\n(prompt, 40–100 words)', ...imgs.map(s => `=== IMAGE ${s.path} ===\n(prompt, 40–100 words)`)].filter(Boolean).join('\n');
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+function parsePicturePrompts(text) {
+  const out = {}, marks = [...stripThink(text).matchAll(/^\s*[*#]*\s*===\s*(ICON|SOCIAL|IMAGE\s+(.+?))\s*===\s*[*]*\s*$/gim)];
+  const t = stripThink(text);
+  marks.forEach((m, i) => {
+    const body = t.slice(m.index + m[0].length, i + 1 < marks.length ? marks[i + 1].index : t.length).trim();
+    if (body.length > 10) out[m[2] ? 'image:' + m[2].trim() : m[1].toLowerCase()] = body.slice(0, 1500);
+  });
+  return out;
+}
+async function makePictures(rec, again = false) {
+  if (S.run) return toast('Something is already running');
+  if (!relayURL()) { toast('Making pictures needs your relay (Settings → Validate, guide step 6).', 6000); return; }
+  let refs = again ? (rec.assets || []).map(a => ({ path: a.path, role: /favicon|icon|apple-touch|android-chrome/i.test(a.path) ? 'icon' : a.w === 1200 && a.h === 630 ? 'social' : 'image', w: a.w, h: a.h, sizes: `${a.w}x${a.h}` })) : pictureRefs(rec);
+  const repo = rec.targetRepo || [...(rec.sent || [])].reverse().find(x => x.repo)?.repo;
+  if (!again && repo && S.settings.ghToken && refs.length) {
+    toast('Checking which pictures the repository already has…');
+    const have = await repoPaths(repo);
+    rec.inRepo = refs.filter(r => have.has(r.path.toLowerCase())).map(r => r.path.toLowerCase()); // remembered, so the button stops counting them
+    refs = refs.filter(r => !have.has(r.path.toLowerCase()));
+  }
+  if (!refs.length) { DB.put(rec).catch(() => {}); render(); return toast('No missing pictures: everything the pages point to already exists.', 5000); }
+  const specs = refs.map(pictureSpec).slice(0, 12);
+  const imgs = specs.filter(s => s.role === 'image').slice(0, 4);
+  const jobsNeeded = [specs.some(s => s.role === 'icon') && 'icon', specs.some(s => s.role === 'social') && 'social', ...imgs.map(s => 'image:' + s.path)].filter(Boolean);
+  const est = Math.round(jobsNeeded.reduce((n, k) => {
+    const s = k === 'icon' ? { w: 1024, h: 1024 } : k === 'social' ? { w: 1200, h: 630 } : imgs.find(x => 'image:' + x.path === k);
+    const [w, h] = drawSize(s.w, s.h); return n + unitsFor('flux-2-klein-4b', w, h);
+  }, 0));
+  if (!confirm(`Make ${specs.length} missing picture${specs.length > 1 ? 's' : ''} (${specs.map(s => s.path).join(', ')})?\n\nIt draws ${jobsNeeded.length} picture${jobsNeeded.length > 1 ? 's' : ''} (icons are all made from one) and uses about ${est} of today's ${Math.max(0, DAILY_UNITS - unitsUsed()).toLocaleString()} free image units left.`)) return;
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true);
+  rec.picJob = { at: Date.now(), turn: null, images: [], notes: [] };
+  S.open.add('pictures'); render();
+  try {
+    let prompts = {};
+    if (rec.moderator) {
+      const t = artTurn(rec.moderator, 'Art director'); t.color = MOD_COLOR; rec.picJob.turn = t;
+      rec.moderator.status = 'active';
+      if (await runTurn(rec, rec.moderator, t, () => picturesMessages(rec, specs), 1, { temperature: 0.5 })) prompts = parsePicturePrompts(t.text);
+    }
+    if (S.run?.stopped) return;
+    const about = rec.question.replace(/\s+/g, ' ').slice(0, 200);
+    const fallback = { icon: `A bold, simple, flat symbol for: ${about}. Centred on a plain background, two colours, clean edges, readable at small sizes.`, social: `A wide, eye-catching, modern illustration for: ${about}. Main subject centred with space around it, rich colours, soft lighting.` };
+    const jobs = jobsNeeded.map(k => {
+      const s = k === 'icon' ? { w: 1024, h: 1024 } : k === 'social' ? { w: 1200, h: 630 } : imgs.find(x => 'image:' + x.path === k);
+      const [w, h] = drawSize(s.w, s.h);
+      return { id: uid(), key: k, title: k === 'icon' ? 'Site icon' : k === 'social' ? 'Sharing picture' : k.slice(6), prompt: prompts[k] || fallback[k] || `${s.alt || 'An illustration'} for: ${about}. Clean, modern, natural lighting.`, model: 'flux-2-klein-4b', w, h, seed: Math.floor(Math.random() * 1e9), status: 'waiting' };
+    });
+    rec.picJob.images = jobs; render();
+    await Promise.all(jobs.map(j => renderImage(rec, j, [])));
+    if (S.run?.stopped) return;
+    const assets = [...(rec.assets || [])];
+    const put = a => { const i = assets.findIndex(x => x.path === a.path); if (i >= 0) assets[i] = a; else assets.push(a); };
+    for (const s of specs) {
+      const j = jobs.find(x => x.key === (s.role === 'icon' ? 'icon' : s.role === 'social' ? 'social' : 'image:' + s.path));
+      if (!j || j.status !== 'done') { rec.picJob.notes.push(`${s.path}: not made (${j?.error || 'skipped'})`); continue; }
+      if (s.mime === 'image/x-icon') { put({ path: s.path, mime: s.mime, b64: await makeIco(j.src), w: 48, h: 48, preview: await resizeTo(j.src, 64, 64) }); continue; }
+      let url = await resizeTo(j.src, s.w, s.h, s.mime);
+      let mime = url.slice(5, url.indexOf(';'));
+      if (mime !== s.mime) rec.picJob.notes.push(`${s.path}: saved as ${mime.split('/')[1].toUpperCase()} (this browser can't write ${s.mime.split('/')[1].toUpperCase()}); browsers still show it.`);
+      put({ path: s.path, mime: s.mime, b64: b64Of(url), w: s.w, h: s.h, preview: s.w * s.h > 300000 ? await resizeTo(url, Math.round(s.w * 360 / Math.max(s.w, s.h)), Math.round(s.h * 360 / Math.max(s.w, s.h)), 'image/jpeg') : url });
+    }
+    rec.assets = assets;
+    toast(`${assets.length} picture${assets.length > 1 ? 's' : ''} ready: they go with ⬇ Files and Send to GitHub`, 5000);
+  } catch (e) { console.error(e); rec.picJob.notes.push('Unexpected error: ' + (e.message || e)); }
+  finally {
+    rec.status = 'done'; S.run = null; wakeLock(false);
+    await DB.put(rec); render();
+  }
+}
+function picturesHTML(rec) {
+  const job = rec.picJob, assets = rec.assets || [];
+  if (!job && !assets.length) return '';
+  const running = S.run && S.run.rec === rec;
+  return `<section class="verdict pictures"><div class="vh">🎨 PICTURES <span class="model">${assets.length ? `${assets.length} ready` : running ? 'drawing…' : ''}</span></div>
+    ${running && job?.turn && job.turn.status !== 'done' ? `<p class="small muted"><span class="pulse"></span> The art director is writing the prompts…</p>` : ''}
+    ${running && job?.images.length ? `<div class="gallery">${job.images.map(i => `<figure class="imgcard">${i.status === 'done' ? `<img src="${i.src}" alt="">` : i.status === 'failed' ? `<div class="imgph err">✗ ${esc(i.error || 'Failed')}</div>` : `<div class="imgph"><span class="pulse"></span> ${i.status === 'working' ? 'Drawing…' : 'Waiting…'}</div>`}<figcaption><b>${esc(i.title)}</b></figcaption></figure>`).join('')}</div>` : ''}
+    ${assets.length ? `<div class="assets">${assets.map(a => `<figure class="asset"><img src="${a.preview || `data:${a.mime};base64,${a.b64}`}" alt=""><figcaption>${esc(a.path)}<span class="small muted">${a.w}×${a.h}</span></figcaption></figure>`).join('')}</div>
+      <p class="small muted">These are added to ⬇ Files and 📤 Send to GitHub.</p>` : ''}
+    ${(job?.notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('')}
+    ${!running && assets.length ? '<div class="row"><button class="btn sm" data-act="bPicsAgain">🎨 Draw them again</button><button class="btn sm danger" data-act="bPicsClear">Remove pictures</button></div>' : ''}</section>`;
 }
 
 // ---------------------------------------------------------------- failure prompt (modal)
@@ -3258,7 +3797,10 @@ function customForm(existing) {
 
 // ---------------------------------------------------------------- actions
 async function loadHistory() {
-  try { S.history = (await DB.all()).sort((a, b) => b.createdAt - a.createdAt); } catch { S.history = []; }
+  let all = [];
+  try { all = (await DB.all()).sort((a, b) => b.createdAt - a.createdAt); } catch {}
+  S.personas = all.filter(d => d.kind === 'persona');
+  S.history = all.filter(d => d.kind !== 'persona');
   for (const d of S.history) if (d.status === 'running' && S.run?.rec.id !== d.id) d.status = 'interrupted';
 }
 async function switchTab(tab) {
@@ -3421,6 +3963,14 @@ document.addEventListener('click', async e => {
   if (ca) { S.cAspect = ca.dataset.caspect; return render(); }
   const cq = t.closest('[data-cquality]');
   if (cq) { S.cQuality = cq.dataset.cquality; return render(); }
+  const cpe = t.closest('[data-cpersona]');
+  if (cpe) { S.cPersona = cpe.dataset.cpersona || null; return render(); }
+  const ei = t.closest('[data-editimg]');
+  if (ei) { const i = S.current?.images?.find(x => x.id === ei.dataset.editimg); if (i) editModal(S.current, i); return; }
+  const tp = t.closest('[data-topersona]');
+  if (tp) { const i = S.current?.images?.find(x => x.id === tp.dataset.topersona); if (i) personaFromImage(i); return; }
+  const cc = t.closest('[data-copycap]');
+  if (cc) { const [a, b] = cc.dataset.copycap.split(':').map(Number); return copyText(S.current.captions[a].texts[b], 'Caption copied'); }
   const rx = t.closest('[data-refx]');
   if (rx) { S.cRefs.splice(Number(rx.dataset.refx), 1); return render(); }
   const imgOf = id => S.current?.images?.find(i => i.id === id);
@@ -3456,6 +4006,12 @@ document.addEventListener('click', async e => {
   if (act === 'validateNew') return startValidate(null);
   if (act === 'createNew') return startCreate();
   if (act === 'imgAgain') return anotherVersion(cur);
+  if (act === 'captions') return captionModal(cur);
+  if (act === 'personaNew') return personaModal();
+  if (act === 'personaEdit') { const p = personaById(S.cPersona); if (p) personaModal({ ...p, refs: [...p.refs], isNew: false }); return; }
+  if (act === 'bPics') return makePictures(cur);
+  if (act === 'bPicsAgain') return makePictures(cur, true);
+  if (act === 'bPicsClear') { if (confirm('Remove the pictures MAGI made for this build?')) { cur.assets = []; cur.picJob = null; await DB.put(cur); render(); } return; }
   if (act === 'relayCheck') return relayCheck();
   if (act === 'shotZoom') { S.open.has('shot') ? S.open.delete('shot') : S.open.add('shot'); return render(); }
   if (act === 'fixIt') { S.buildDraft = fixItText(cur); S.followDraft = null; render(); $('#buildCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
@@ -3493,7 +4049,7 @@ document.addEventListener('click', async e => {
   if (act === 'reask') {
     const c = S.current;
     S.mode = c.kind || 'debate';
-    if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cRefs = [...(c.refs || [])]; }
+    if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
     else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
     else S.draft = c.question;
     S.current = null; render(); return window.scrollTo(0, 0);
@@ -3509,7 +4065,7 @@ document.addEventListener('click', async e => {
   if (act === 'export') return exportData();
   if (act === 'import') return $('#importFile').click();
   if (act === 'wipe') {
-    if (confirm('Delete ALL saved debates from this iPhone? This cannot be undone.')) { await DB.clear(); S.history = []; if (!S.run) S.current = null; toast('All debates deleted'); render(); }
+    if (confirm('Delete ALL saved debates from this iPhone? Your personas are kept. This cannot be undone.')) { for (const d of await DB.all()) if (d.kind !== 'persona') await DB.del(d.id); S.history = []; if (!S.run) S.current = null; toast('All debates deleted'); render(); }
   }
 });
 document.addEventListener('input', e => {
@@ -3566,6 +4122,8 @@ document.addEventListener('change', async e => {
 // ---------------------------------------------------------------- boot
 (async function boot() {
   render();
+  await loadHistory(); // personas are needed on the Create screen
+  if (S.tab === 'debate' && !S.current) render();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   try { navigator.storage?.persist?.(); } catch {}
   if (Object.values(S.settings.keys).some(Boolean) && catalogStale()) {

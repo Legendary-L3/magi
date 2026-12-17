@@ -260,3 +260,20 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .imgcard.big figcaption .row { width: 100%; }
 .verdict .imgcard { margin: 10px 0 0; }
 .qcard .refs img { width: 44px; height: 44px; }
+
+/* ---- Persona, edit, captions, build pictures */
+.pchip { display: inline-flex; align-items: center; gap: 6px; }
+.pchip img { width: 22px; height: 22px; border-radius: 50%; object-fit: cover; }
+.cropwrap { position: relative; display: inline-block; max-width: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
+.cropwrap img { display: block; max-width: 100%; max-height: 52vh; border-radius: 8px; }
+.cropbox { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 9999px rgba(0,0,0,.55); border-radius: 4px; cursor: move; touch-action: none; }
+.editprev { display: block; max-width: 100%; max-height: 34vh; margin: 0 auto 10px; border-radius: 10px; }
+.sheet textarea, .sheet input[type=text] { width: 100%; margin-top: 4px; }
+.cap { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 6px 0; }
+.captext { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 6px; }
+.cap .row { justify-content: space-between; align-items: center; }
+.assets { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; margin: 8px 0; }
+.asset { margin: 0; text-align: center; }
+.asset img { max-width: 100%; max-height: 96px; border-radius: 8px; background: repeating-conic-gradient(#2a2f3d 0 25%, #1f2330 0 50%) 0 0 / 12px 12px; }
+.asset figcaption { font-size: 12px; overflow-wrap: anywhere; display: flex; flex-direction: column; }
+.small.err, span.err { color: #ff7a7a; }

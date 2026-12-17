@@ -32,6 +32,8 @@ Turn a debate (🛠 **Build** under the verdict) or a fresh idea (the **Build** 
 
 Getting it out: **Copy**, a Copy button on every code block, **Share / PDF** (Markdown file, text or print to PDF), **Checklist** (tick off steps; progress is saved), **Files** (a .zip of every `File:` block) and **Build prompt** (the plan wrapped as a ready-to-paste prompt for a coding AI).
 
+**🎨 Make missing pictures:** if the pages point to pictures that don't exist yet (favicon, home-screen icons, the sharing picture, `<img>` files), MAGI finds them, skips any already in your repository, has the art director write prompts in one shared look, draws them on Cloudflare's free FLUX model, and saves each at the exact size and format (including a real `.ico`). They go along with **⬇ Files** and **📤 Send to GitHub**. Validate's Fix-it builds point missing pictures at simple file names so this button can fill them in.
+
 **📤 Send to GitHub:** puts the build's files and guide straight into one of your repositories, as a pull request to review (default), as a pull request that is merged straight away (**Auto-merge**: no stop, but GitHub's Revert button stays available), straight onto `main`, or into a new repository. It can also turn on GitHub Pages and add a checklist issue. It needs a separate fine-grained token (Settings → Send builds to GitHub): give it access to selected repositories only, with **Contents** and **Pull requests** set to Read and write, plus **Issues** for the checklist and **Pages** + **Administration** to switch on GitHub Pages. Creating new repositories also needs All repositories access and **Administration**. MAGI talks to GitHub's API directly from your phone; the token never leaves it.
 
 ## Validate
@@ -58,7 +60,13 @@ Describe the picture, pick what it's for (logo symbol, profile picture, banner, 
 6. **Final:** FLUX.2 klein 9B redraws the winner at full quality, starting from the winning draft.
 7. **Final check:** a seeing model compares draft and final; if the draft is better, it stays the pick.
 
-Save or share any version, pick a different draft with **★ Use**, or tap **Another version** for a new take. Logos are drawn as a symbol without lettering (add the name as real text afterwards); other pictures avoid text unless you ask for specific words. Create needs the relay with Workers AI (step 6 of [relay/README.md](relay/README.md)); the free allowance is about 4–5 Best runs a day, and MAGI shows how much is left.
+Save or share any version, pick a different draft with **★ Use**, or tap **Another version** for a new take.
+
+**👤 Personas:** save a made-up adult character (name, looks, caption voice and 1–3 reference pictures you frame with a crop tool, or tap **👤 Make persona** on a picture MAGI made). Pick the persona on the Create screen and every concept, draft and final keeps the same face and body: the reference goes to the image model, the critics compare each draft against it, and a model that can see checks the result ("Same person: 9/10", or a ⚠ when it drifts). Persona pictures stay platform-safe (clothed; swimwear and fitness wear are fine). Use only pictures of the made-up character, never of a real person.
+
+**✎ Edit** any picture: describe the change (outfit, background, pose, light), the art director turns it into a precise edit instruction, and FLUX.2 redraws it from the original (Fast ≈ 115 units, Best ≈ 1,700).
+
+**✍️ Captions** for X (280 characters) or Bluesky (300): every seat writes two in the persona's voice, the editor keeps and sharpens the best three, with a character count and Copy button. Tones: Casual, Flirty, Suggestive. **Unfiltered** appears only when an uncensored model (such as Dolphin or Venice) is on your free OpenRouter list; that model writes alone and is never swapped for another. Use those captions only on posts with an adult-content label. Logos are drawn as a symbol without lettering (add the name as real text afterwards); other pictures avoid text unless you ask for specific words. Create needs the relay with Workers AI (step 6 of [relay/README.md](relay/README.md)); the free allowance is about 4–5 Best runs a day, and MAGI shows how much is left.
 
 ## Free models only
 MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
