@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.23';
+const APP_VERSION = '1.24';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -58,6 +58,7 @@ const CATALOG_MAX_AGE = 60 * 60 * 1000; // re-check free models if older than 1h
 const DEFAULTS = {
   keys: { google: '', groq: '', github: '', cerebras: '', openrouter: '', mistral: '' },
   relay: '', // your Cloudflare relay address, for GitHub Models
+  ghToken: '', ghLogin: '', // token for Send to GitHub (separate from the Models one)
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
@@ -1253,7 +1254,8 @@ function editorMessages(rec, compact) {
   const user = buildIntro(rec, compact) + `LATEST DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
     (reviews ? `THE TEAM'S REVIEWS:\n\n${reviews}` : '(No reviews were written.)') + fc + '\n\n' +
     'Instructions: apply every blocker fix, and every other fix that is clearly correct, raised by 2 or more reviewers, or confirmed by the fact-check. ' +
-    'Correct anything the fact-check proved wrong. Do not add untested extras. Do not mention seats or reviewers inside the document.\n' +
+    'Correct anything the fact-check proved wrong. Do not add untested extras. Do not mention seats or reviewers inside the document. ' +
+    (rec.factcheck?.status === 'done' ? '' : 'No live fact-check was run, so do NOT claim anything was "verified" or "confirmed", and do not rate confidence High. ') + '\n' +
     'Reply in exactly this format:\n===DOCUMENT===\n(the final complete document in Markdown)\n===NOTES===\n' +
     '## Open issues\n(bullets: disagreements that remain and anything the person must verify, naming seats; or "None")\n' +
     '## Confidence\nHigh / Medium / Low, with one sentence why. High only if no blockers remain and the reviewers scored it 8/10 or more on average.';
@@ -1371,6 +1373,8 @@ async function runFinal(rec) {
   if (ok) {
     rec.finalDoc = docOf(rec.summary.text);
     rec.finalNotes = notesOf(rec.summary.text);
+    if (/##\s*Confidence\s*\n+\s*[*_]*\s*High/i.test(rec.finalNotes) && rec.factcheck?.status !== 'done')
+      rec.summary.notes.push('⚠ The editor rated confidence High, but no live fact-check was run, so nothing was actually verified. Treat it as Medium.');
     if (wc(rec.finalDoc) < wc(before) * 0.55) { rec.finalDoc = before; rec.summary.notes.push("The editor's version dropped too much, so the team's latest draft is shown instead."); }
   }
 }
@@ -1535,7 +1539,9 @@ function buildHTML(rec) {
         <button class="btn sm${S.checklist ? ' on' : ''}" data-act="bChecklist">☑ Checklist <span id="chkProg"></span></button>
         ${files.length ? `<button class="btn sm" data-act="bZip">⬇ Files (${files.length})</button>` : ''}
         <button class="btn sm" data-act="bPrompt">🤖 Build prompt</button>
+        <button class="btn sm" data-act="bGitHub">📤 Send to GitHub</button>
       </div>
+      ${(rec.sent || []).length ? `<div class="small muted" style="margin:4px 0">Sent to GitHub: ${rec.sent.map(x => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.repo)}${x.pr ? ' #' + x.pr : ''}</a>${x.site ? ` (<a href="${esc(x.site)}" target="_blank" rel="noopener">site</a>)` : ''}`).join(' · ')}</div>` : ''}
       <div class="body doc${S.checklist ? ' checklist' : ''}">${md(doc)}</div></section>`;
     if (rec.finalNotes || scores.length) {
       h += `<section class="verdict" data-turn="notes"><div class="vh">◎ OPEN ISSUES & CONFIDENCE</div>
@@ -1580,6 +1586,203 @@ function decorate() {
     li.insertAdjacentHTML('afterbegin', `<input type="checkbox" class="chk" data-chk="${i}"${on ? ' checked' : ''}>`);
   });
   const p = $('#chkProg'); if (p) p.textContent = `${done}/${items.length}`;
+}
+
+// ---------------------------------------------------------------- send to GitHub
+// Uses GitHub's normal API straight from the phone (it allows browser apps). Your token stays on this iPhone.
+const GH = 'https://api.github.com';
+const GH_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+async function gh(path, { method = 'GET', body, token = S.settings.ghToken } = {}) {
+  const res = await fetch(GH + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let j = null; try { j = await res.json(); } catch {}
+  if (!res.ok) {
+    const e = new Error((j && (j.message + (j.errors ? ': ' + j.errors.map(x => x.message || x.code).join(', ') : ''))) || `${res.status} ${res.statusText}`);
+    e.status = res.status; throw e;
+  }
+  return j;
+}
+/** Plain-English reason for a GitHub error, naming the token permission that is probably missing. */
+function ghExplain(e, step) {
+  const perm = { repo: 'Administration: Read and write (and "All repositories" access)', files: 'Contents: Read and write', pr: 'Pull requests: Read and write', pages: 'Pages: Read and write', issues: 'Issues: Read and write' }[step];
+  if (e.status === 401) return 'GitHub refused the token. It may be mistyped or expired: create a new one in Settings.';
+  if (e.status === 403 || (e.status === 404 && step !== 'pages')) return `GitHub refused this step. Your token probably needs "${perm}"${step === 'repo' ? '' : ' for this repository'}. Edit the token on GitHub to add it.`;
+  if (e.status === 422 && step === 'repo' && /exist/i.test(e.message)) return 'You already have a repository with that name. Pick another name, or choose it from the list.';
+  if (step === 'pages' && /private|plan|upgrade/i.test(e.message)) return 'GitHub Pages is free only for public repositories.';
+  if (e instanceof TypeError) return "Couldn't reach GitHub. Check your connection.";
+  return e.message;
+}
+async function ghCheckToken() {
+  if (!S.settings.ghToken) return toast('Paste a GitHub token first');
+  toast('Checking token…');
+  try {
+    const u = await gh('/user');
+    S.settings.ghLogin = u.login; saveSettings();
+    toast(`Connected as ${u.login} ✓`); render();
+  } catch (e) { toast(ghExplain(e, 'files'), 6000); }
+}
+async function ghRepos() {
+  const list = await gh('/user/repos?per_page=100&sort=updated');
+  return list.filter(r => r.permissions?.push !== false).map(r => ({ full: r.full_name, def: r.default_branch, priv: r.private, empty: r.size === 0 }));
+}
+/** What gets uploaded: the build's files, plus the guide as README.md (or GUIDE.md if the build has its own README). */
+function ghFiles(rec) {
+  const files = filesOf(finalDocOf(rec));
+  const hasReadme = files.some(f => f.path.toLowerCase() === 'readme.md');
+  files.push({ path: hasReadme ? 'GUIDE.md' : 'README.md', text: buildMarkdown(rec) });
+  return files;
+}
+function ghChecklist(rec) {
+  const lines = finalDocOf(rec).split('\n');
+  const steps = [];
+  for (const l of lines) {
+    let m;
+    if ((m = l.match(/^#{2,3}\s+(.+)$/))) steps.push(`- [ ] **${m[1].replace(/\*+/g, '').trim()}**`);
+    else if ((m = l.match(/^(\d+)[.)]\s+(.+)$/))) steps.push(`  - [ ] ${m[2].trim()}`);
+  }
+  return steps.join('\n');
+}
+async function sendToGitHub(rec, o, log) {
+  const step = async (label, kind, fn) => {
+    log(`… ${label}`, label);
+    try { const r = await fn(); log(`✓ ${label}`, label); return r; }
+    catch (e) { log(`✗ ${label}: ${ghExplain(e, kind)}`, label); e.done = true; throw e; }
+  };
+  const files = ghFiles(rec);
+  let owner, repo, base, created = false;
+  if (o.newName) {
+    const r = await step(`Create repository ${o.newName}`, 'repo', () => gh('/user/repos', { method: 'POST', body: { name: o.newName, description: rec.question.slice(0, 300), private: !o.public, auto_init: true } }));
+    [owner, repo] = r.full_name.split('/'); base = r.default_branch || 'main'; created = true;
+  } else {
+    [owner, repo] = o.repo.split('/');
+    const r = await step(`Open ${o.repo}`, 'files', () => gh(`/repos/${owner}/${repo}`));
+    base = r.default_branch || 'main';
+  }
+  const R = `/repos/${owner}/${repo}`;
+  // The latest commit on the main branch (a brand-new repo can take a moment to be ready; an empty one gets a first file).
+  let head;
+  for (let i = 0; i < 6 && !head; i++) {
+    try { head = (await gh(`${R}/git/ref/heads/${base}`)).object.sha; }
+    catch (e) {
+      if (e.status === 409 || (e.status === 404 && !created)) {
+        await step('Start the empty repository', 'files', () => gh(`${R}/contents/README.md`, { method: 'PUT', body: { message: 'Start repository', content: btoa('# ' + repo + '\n') } }));
+      } else if (e.status !== 404) { log(`✗ Read the repository: ${ghExplain(e, 'files')}`); e.done = true; throw e; }
+      await new Promise(r => setTimeout(r, 1200));
+    }
+  }
+  if (!head) { const e = new Error('The repository was not ready. Try again in a minute.'); log('✗ ' + e.message); e.done = true; throw e; }
+  const baseTree = (await gh(`${R}/git/commits/${head}`)).tree.sha;
+  const tree = await step(`Upload ${files.length} file${files.length > 1 ? 's' : ''} (${files.map(f => f.path).join(', ')})`, 'files', async () => {
+    const items = [];
+    for (const f of files) {
+      const b = await gh(`${R}/git/blobs`, { method: 'POST', body: { content: f.text, encoding: 'utf-8' } });
+      items.push({ path: f.path, mode: '100644', type: 'blob', sha: b.sha });
+    }
+    return gh(`${R}/git/trees`, { method: 'POST', body: { base_tree: baseTree, tree: items } });
+  });
+  const msg = `MAGI build: ${rec.question.replace(/\s+/g, ' ').slice(0, 60)}`;
+  const commit = await step('Save the changes', 'files', () => gh(`${R}/git/commits`, { method: 'POST', body: { message: msg, tree: tree.sha, parents: [head] } }));
+  const result = { repo: `${owner}/${repo}`, at: Date.now(), url: `https://github.com/${owner}/${repo}` };
+  if (o.pr && !created) {
+    const branch = `magi/${slug(rec.question).slice(0, 30)}-${Date.now().toString(36)}`;
+    await step(`Create branch ${branch}`, 'files', () => gh(`${R}/git/refs`, { method: 'POST', body: { ref: 'refs/heads/' + branch, sha: commit.sha } }));
+    const pr = await step('Open a pull request', 'pr', () => gh(`${R}/pulls`, { method: 'POST', body: {
+      title: msg, head: branch, base,
+      body: `Built by the MAGI team.\n\n**Task:** ${rec.question}\n\n${rec.finalNotes || ''}\n\nReview the files, then tap **Merge pull request**.`,
+    } }));
+    result.url = pr.html_url; result.pr = pr.number;
+  } else {
+    await step(`Add it to ${base}`, 'files', () => gh(`${R}/git/refs/heads/${base}`, { method: 'PATCH', body: { sha: commit.sha } }));
+    result.url = `https://github.com/${owner}/${repo}/commit/${commit.sha}`;
+  }
+  if (o.pages) {
+    try {
+      await step('Turn on GitHub Pages', 'pages', () => gh(`${R}/pages`, { method: 'POST', body: { source: { branch: base, path: '/' } } }).catch(e => { if (e.status === 409) return null; throw e; }));
+      result.site = `https://${owner.toLowerCase()}.github.io/${repo}/`;
+      log(result.pr ? `ℹ The site goes live after you merge the pull request: ${result.site}` : `ℹ The site goes live in a few minutes: ${result.site}`);
+    } catch (e) { if (!e.done) throw e; } // keep going: the files are already there
+  }
+  if (o.issues) {
+    try {
+      const iss = await step('Create a checklist issue', 'issues', () => gh(`${R}/issues`, { method: 'POST', body: { title: 'Build checklist (from MAGI)', body: `Tick these off as you go.\n\n${ghChecklist(rec) || '- [ ] Follow the guide in the README'}` } }));
+      result.issue = iss.html_url;
+    } catch (e) { if (!e.done) throw e; }
+  }
+  return result;
+}
+function ghSendModal(rec) {
+  if (!S.settings.ghToken) {
+    toast('First add a GitHub token in Settings → Send builds to GitHub', 5000);
+    return switchTab('settings');
+  }
+  const el = $('#modal');
+  const files = ghFiles(rec);
+  const hasSite = files.some(f => /(^|\/)index\.html$/i.test(f.path));
+  el.innerHTML = `<div class="sheet"><h3>📤 Send to GitHub</h3>
+    <p class="small muted" style="margin-top:0">Uploads ${files.length} file${files.length > 1 ? 's' : ''}: ${esc(files.map(f => f.path).join(', '))}.</p>
+    <div class="stack">
+      <label class="small muted">Repository<select id="ghRepo"><option value="">Loading your repositories…</option><option value="__new">+ Create a new repository</option></select></label>
+      <label class="small muted" id="ghNewWrap" style="display:none">New repository name<input type="text" id="ghNew" value="${esc(slug(rec.question).slice(0, 40))}" autocapitalize="off" spellcheck="false"></label>
+      <div class="seg" id="ghModeSeg"><button data-ghmode="pr" class="on">Pull request</button><button data-ghmode="main">Straight to main</button></div>
+      <label class="toggle"><div><div class="t">Turn on GitHub Pages</div><div class="d">Publishes the site at your-name.github.io/repo. Free for public repositories.</div></div><span class="switch"><input type="checkbox" id="ghPages"${hasSite ? ' checked' : ''}><span></span></span></label>
+      <label class="toggle"><div><div class="t">Checklist issue</div><div class="d">Adds an issue with the guide's steps as tick boxes.</div></div><span class="switch"><input type="checkbox" id="ghIssues"><span></span></span></label>
+      <label class="toggle" id="ghPublicWrap" style="display:none"><div><div class="t">Public repository</div><div class="d">Needed for free GitHub Pages. Anyone can see the files.</div></div><span class="switch"><input type="checkbox" id="ghPublic"${hasSite ? ' checked' : ''}><span></span></span></label>
+      <div id="ghLog" class="ghlog"></div>
+      <button class="btn primary block" data-gh="send">Send</button>
+      <button class="btn block" data-gh="close">Close</button>
+    </div>
+    <p class="small muted" id="ghHint">A pull request lets you look over the files on GitHub before they go live. Files with the same name in the repository are replaced.</p></div>`;
+  el.classList.remove('hidden');
+  let mode = 'pr', busy = false;
+  const sel = $('#ghRepo');
+  const sync = () => {
+    const isNew = sel.value === '__new';
+    $('#ghNewWrap').style.display = isNew ? '' : 'none';
+    $('#ghPublicWrap').style.display = isNew ? '' : 'none';
+    $('#ghModeSeg').style.display = isNew ? 'none' : '';
+    $('#ghHint').textContent = isNew
+      ? 'A new repository gets the files straight away (there is nothing to review against). Creating repositories needs the token\'s Administration permission.'
+      : 'A pull request lets you look over the files on GitHub before they go live. Files with the same name in the repository are replaced.';
+  };
+  ghRepos().then(list => {
+    if (!$('#ghRepo')) return;
+    const last = rec.sent?.[rec.sent.length - 1]?.repo;
+    sel.innerHTML = list.map(r => `<option value="${esc(r.full)}"${r.full === last ? ' selected' : ''}>${esc(r.full)}${r.priv ? ' (private)' : ''}</option>`).join('') + '<option value="__new">+ Create a new repository</option>';
+    if (!list.length) sel.value = '__new';
+    sync();
+  }).catch(e => { sel.innerHTML = '<option value="__new">+ Create a new repository</option>'; sync(); toast(ghExplain(e, 'files'), 6000); });
+  sel.onchange = sync;
+  el.onclick = async e => {
+    const m = e.target.closest('[data-ghmode]');
+    if (m) { mode = m.dataset.ghmode; document.querySelectorAll('[data-ghmode]').forEach(b => b.classList.toggle('on', b === m)); return; }
+    const b = e.target.closest('[data-gh]'); if (!b) return;
+    if (b.dataset.gh === 'close') { if (!busy) { el.classList.add('hidden'); el.innerHTML = ''; render(); } return; }
+    if (busy) return;
+    const isNew = sel.value === '__new';
+    const o = { repo: isNew ? null : sel.value, newName: isNew ? $('#ghNew').value.trim().replace(/[^\w.-]+/g, '-') : null, pr: mode === 'pr', pages: $('#ghPages').checked, issues: $('#ghIssues').checked, public: $('#ghPublic').checked };
+    if (isNew && !o.newName) return toast('Give the repository a name');
+    if (!isNew && !o.repo) return toast('Pick a repository');
+    busy = true; b.disabled = true; b.textContent = 'Sending…';
+    const out = $('#ghLog'); out.innerHTML = '';
+    const log = (line, id = line.slice(2)) => {
+      const prev = [...out.children].find(x => x.dataset.k === id);
+      const html = esc(line).replace(/(https:\/\/[^\s]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+      if (prev) prev.innerHTML = html; else out.insertAdjacentHTML('beforeend', `<div data-k="${esc(id)}">${html}</div>`);
+    };
+    try {
+      const r = await sendToGitHub(rec, o, log);
+      (rec.sent = rec.sent || []).push(r); DB.put(rec).catch(() => {});
+      out.insertAdjacentHTML('beforeend', `<div class="ok" style="margin-top:8px"><b>Done.</b> <a href="${esc(r.url)}" target="_blank" rel="noopener">${r.pr ? `Open pull request #${r.pr}` : 'Open on GitHub'} ↗</a>${r.site ? ` · <a href="${esc(r.site)}" target="_blank" rel="noopener">Site ↗</a>` : ''}${r.issue ? ` · <a href="${esc(r.issue)}" target="_blank" rel="noopener">Checklist ↗</a>` : ''}</div>`);
+      b.textContent = 'Sent ✓';
+    } catch (er) {
+      if (!er.done) log('✗ ' + ghExplain(er, 'files'));
+      b.disabled = false; b.textContent = 'Try again';
+    }
+    busy = false;
+  };
 }
 
 // ---------------------------------------------------------------- failure prompt (modal)
@@ -1892,6 +2095,12 @@ function settingsHTML() {
       <p class="small muted" style="margin:4px 0 8px;overflow-wrap:anywhere">${esc(c.base)}<br>${c.models.length ? c.models.map(esc).join(', ') : '<span class="err">No models added yet</span>'}</p>
       <div class="row"><button class="btn sm" data-ctest="${c.id}">Test</button><button class="btn sm" data-cedit="${c.id}">Edit</button><button class="btn sm danger" data-cdel="${c.id}">Remove</button></div></div>`).join('')}
     <button class="btn block" data-act="addCustom">+ Add custom AI</button>
+    <h2>Send builds to GitHub</h2>
+    <div class="card prov"><div class="row"><h3 class="grow">GitHub token</h3><span class="status">${st.ghToken ? (st.ghLogin ? `<span class="ok">✓ ${esc(st.ghLogin)}</span>` : '<span class="muted">Saved; not checked yet</span>') : '<span class="muted">Not set up</span>'}</span></div>
+      <p class="small muted" style="margin:4px 0 8px">Lets MAGI put a finished build into a repository: files, a pull request, GitHub Pages. This is a separate token from GitHub Models. Create a fine-grained token, set <b>Repository access</b> to <b>Only select repositories</b> (pick the ones MAGI may use), and under <b>Repository permissions</b> set <b>Contents</b> and <b>Pull requests</b> to <b>Read and write</b>. Optional: <b>Pages</b> (publish sites) and <b>Issues</b> (checklist) as Read and write. To let MAGI create new repositories it needs <b>All repositories</b> access and <b>Administration: Read and write</b>; skipping that is safer.</p>
+      <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste GitHub token (github_pat_…)" data-ghtoken="1" value="${esc(st.ghToken || '')}" style="flex:1;min-width:0"></div>
+      <div class="row" style="margin-top:8px"><a class="btn sm" href="${GH_TOKEN_URL}" target="_blank" rel="noopener">Create token ↗</a>
+      ${st.ghToken ? '<button class="btn sm" data-act="ghTest">Test</button><button class="btn sm danger" data-act="ghRemove">Remove</button>' : ''}</div></div>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
@@ -2047,7 +2256,7 @@ async function shareDebate(rec) {
 async function exportData() {
   const debates = await DB.all();
   const settings = { ...S.settings };
-  if (!S.settings.exportKeys) { settings.keys = {}; settings.custom = settings.custom.map(c => ({ ...c, key: '' })); }
+  if (!S.settings.exportKeys) { settings.keys = {}; settings.ghToken = ''; settings.custom = settings.custom.map(c => ({ ...c, key: '' })); }
   const json = JSON.stringify({ app: 'magi', version: 1, exportedAt: new Date().toISOString(), settings, debates }, null, 2);
   const name = `magi-backup-${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([json], name, { type: 'application/json' });
@@ -2171,6 +2380,9 @@ document.addEventListener('click', async e => {
   if (act === 'bShare') return buildShare(cur);
   if (act === 'bChecklist') { S.checklist = !S.checklist; return render(); }
   if (act === 'bZip') return downloadFiles(cur);
+  if (act === 'bGitHub') return ghSendModal(cur);
+  if (act === 'ghTest') return ghCheckToken();
+  if (act === 'ghRemove') { S.settings.ghToken = ''; S.settings.ghLogin = ''; saveSettings(); return render(); }
   if (act === 'bPrompt') return copyText(buildPrompt(cur), 'Build prompt copied: paste it into your coding AI');
   if (act === 'addCustom') return customForm(null);
   if (act === 'unbench') { S.catalog.bad = {}; saveCatalog(); toast('All models are available to Auto again'); return render(); }
@@ -2220,6 +2432,7 @@ document.addEventListener('change', async e => {
     if (t.dataset.seat === 'M') S.settings.moderator = t.value; else S.settings.seats[Number(t.dataset.seat)] = t.value;
     saveSettings(); return render();
   }
+  if (t.dataset.ghtoken) { S.settings.ghToken = t.value.trim(); S.settings.ghLogin = ''; saveSettings(); if (S.settings.ghToken) ghCheckToken(); else render(); return; }
   if (t.dataset.key || t.dataset.relay) {
     const p = t.dataset.key || 'github';
     if (t.dataset.relay) S.settings.relay = t.value.trim(); else S.settings.keys[p] = t.value.trim();

@@ -212,3 +212,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
   #print h1 { font-size: 18pt; } #print h2, #print h3, #print h4 { color: #222; }
 }
 .turn header .skip, .vh .skip { margin-left: 6px; padding: 2px 8px; font-size: 12px; letter-spacing: 0; font-weight: 600; }
+.ghlog { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.ghlog:empty { display: none; }
+.ghlog .ok, .ghlog a { color: var(--accent); }

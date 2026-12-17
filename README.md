@@ -30,6 +30,8 @@ Turn a debate (🛠 **Build** under the verdict) or a fresh idea (the **Build** 
 
 Getting it out: **Copy**, a Copy button on every code block, **Share / PDF** (Markdown file, text or print to PDF), **Checklist** (tick off steps; progress is saved), **Files** (a .zip of every `File:` block) and **Build prompt** (the plan wrapped as a ready-to-paste prompt for a coding AI).
 
+**📤 Send to GitHub:** puts the build's files and guide straight into one of your repositories, as a pull request to review (default) or straight onto `main`, or into a new repository. It can also turn on GitHub Pages and add a checklist issue. It needs a separate fine-grained token (Settings → Send builds to GitHub): give it access to selected repositories only, with **Contents** and **Pull requests** set to Read and write, plus **Pages** and **Issues** if you want those. Creating new repositories also needs All repositories access and **Administration**. MAGI talks to GitHub's API directly from your phone; the token never leaves it.
+
 ## Free models only
 MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
 
