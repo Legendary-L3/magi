@@ -10,7 +10,7 @@ It runs on Cloudflare's free plan, stores nothing, and only MAGI can use it.
 
 > **Already have a relay?** Do step 2 again with the new code (Edit code → select all → paste → Deploy), then step 5 for screenshots and step 6 for pictures. Your address stays the same.
 
-You can do all of this on your iPhone in Safari.
+You can do all of this on your iPhone, in Safari or Firefox.
 
 ## 1. Create the Worker
 1. Go to **https://dash.cloudflare.com/sign-up** and make a free account. No card is needed.
