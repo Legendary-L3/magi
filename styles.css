@@ -234,3 +234,29 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .ck > span { flex: none; width: 20px; text-align: center; }
 .ck > div { min-width: 0; overflow-wrap: anywhere; }
 .evidence details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
+
+/* ---- Create */
+.seg.modes button { font-size: 13px; padding: 7px 2px; white-space: nowrap; }
+.btn.on { background: var(--line); border-color: var(--text); }
+.row.wrap { flex-wrap: wrap; }
+.refs { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.refs img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+.refwrap { position: relative; }
+.refx { position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; border-radius: 50%; border: 0; background: var(--line); color: var(--text); font-weight: 700; line-height: 22px; padding: 0; }
+.gallery { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.imgcard { margin: 0 0 10px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; display: flex; flex-direction: column; }
+.imgcard img { display: block; width: 100%; height: auto; cursor: zoom-in; background: var(--panel2); }
+.imgcard.open { grid-column: 1 / -1; }
+.imgcard figcaption { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.imgcard figcaption .row { gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.imgcard .pick { color: #e8c35a; font-weight: 600; font-size: 12px; }
+.imgph { min-height: 140px; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); padding: 16px; text-align: center; font-size: 13px; background: var(--panel2); }
+.imgph.err { color: #ff7a7a; }
+.imgcard.big img { cursor: default; }
+.hitem.withthumb { overflow: hidden; }
+.hthumb { float: right; width: 52px; height: 52px; object-fit: cover; border-radius: 8px; margin-left: 10px; }
+.imgcard .btn.sm { padding: 4px 8px; font-size: 13px; }
+.imgcard.big figcaption { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.imgcard.big figcaption .row { width: 100%; }
+.verdict .imgcard { margin: 10px 0 0; }
+.qcard .refs img { width: 44px; height: 44px; }

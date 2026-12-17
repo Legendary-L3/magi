@@ -4,7 +4,7 @@
 
 Type a question or scenario. Four free AI models from different companies argue over several rounds, then a moderator model writes a summary: where they agree, where they disagree, the strongest arguments, who changed their mind, and how confident the result is.
 
-Three modes: **◎ Debate** a question, **🛠 Build** a document or code together, and **🔎 Validate** a live web page or social profile.
+Three modes: **◎ Debate** a question, **🛠 Build** a document or code together, **🔎 Validate** a live web page or social profile, and **🎨 Create** a picture (logo, profile photo, banner, post…).
 
 **Open the app:** https://legendary-l3.github.io/magi/
 
@@ -47,6 +47,19 @@ Give MAGI a web address (or tap **🔎 Validate** on a build you sent to GitHub)
 
 Validate needs the relay (see [relay/README.md](relay/README.md)). Screenshots use Cloudflare's free Browser Run (step 5 of the guide), with about 100 checks a day included.
 
+## 🎨 Create
+Describe the picture, pick what it's for (logo symbol, profile picture, banner, social post, website image, story, app icon) and a shape, optionally add up to 2 reference pictures, and the panel art-directs it:
+
+1. **Concepts:** every seat proposes its own idea and a detailed image prompt (models that can see also look at your references).
+2. **Shortlist:** the art director (the moderator) picks the 3 strongest, most different directions and sharpens each prompt.
+3. **Drafts:** FLUX.2 klein 4B draws all three (free on Cloudflare; FLUX.1 schnell steps in for squares if it fails). Free image models on your OpenRouter or Google keys join in as extra competitors when available.
+4. **Critique:** every seat that can see pictures (👁) ranks the drafts, lists mistakes and says what to fix.
+5. **Final prompt:** the art director picks the winner and rewrites the prompt with the fixes.
+6. **Final:** FLUX.2 klein 9B redraws the winner at full quality, starting from the winning draft.
+7. **Final check:** a seeing model compares draft and final; if the draft is better, it stays the pick.
+
+Save or share any version, pick a different draft with **★ Use**, or tap **Another version** for a new take. Logos are drawn as a symbol without lettering (add the name as real text afterwards); other pictures avoid text unless you ask for specific words. Create needs the relay with Workers AI (step 6 of [relay/README.md](relay/README.md)); the free allowance is about 4–5 Best runs a day, and MAGI shows how much is left.
+
 ## Free models only
 MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
 
@@ -72,7 +85,7 @@ Note: a few services block apps that run in a browser. If **Test** says it could
 - If only one model is left, MAGI skips to the summary. The summary mentions any roster changes.
 
 ## Privacy
-Everything (keys, settings, debates) is stored **only on your device**, in the browser storage of the installed app. There is no server, apart from your own relay (a free Cloudflare Worker that stores nothing), which is used only for GitHub Models and Validate. Your questions are sent directly to the AI providers you add keys for. Free tiers may use prompts to improve their models, so avoid putting sensitive information in your questions.
+Everything (keys, settings, debates) is stored **only on your device**, in the browser storage of the installed app. There is no server, apart from your own relay (a free Cloudflare Worker that stores nothing), which is used only for GitHub Models, Validate and Create. Your questions are sent directly to the AI providers you add keys for. Free tiers may use prompts to improve their models, so avoid putting sensitive information in your questions.
 
 Use **Settings → Export backup** to save your debates to the Files app.
 

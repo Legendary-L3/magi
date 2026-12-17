@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.31';
+const APP_VERSION = '1.32';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -199,6 +199,10 @@ const S = {
   vOwner: false,     // Validate: "this is my site"
   vUrl: '',          // Validate: address being typed
   vPick: null,       // Validate: one of your builds picked as the target { url, repo, buildId, buildQ }
+  cPurpose: 'other', // Create: what the picture is for
+  cAspect: 'square', // Create: shape
+  cQuality: 'best',  // Create: 'best' (drafts + final) or 'fast' (drafts only)
+  cRefs: [],         // Create: reference pictures (small data URLs)
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -301,6 +305,8 @@ async function fetchProviderModels(p) {
     if (key) { // validate the key (the model list itself is public)
       try { await getJSON(P.base + '/key', key); } catch (e) { if (e.status === 401 || e.status === 403) throw e; }
     }
+    // Free models that can draw are kept separately, as extra competitors in Create.
+    S.catalog.orImage = (j.data || []).filter(m => { const pr = m.pricing || {}; return Number(pr.prompt) === 0 && Number(pr.completion) === 0 && Number(pr.request || 0) === 0 && Number(pr.image || 0) === 0 && (m.architecture?.output_modalities || []).includes('image'); }).map(m => m.id).slice(0, 4);
     return (j.data || []).filter(m => {
       const pr = m.pricing || {};
       const free = Number(pr.prompt) === 0 && Number(pr.completion) === 0 && Number(pr.request || 0) === 0;
@@ -335,6 +341,7 @@ async function fetchProviderModels(p) {
   }
   if (p === 'google') {
     const j = await getJSON(P.base + '/models?pageSize=1000', key, true);
+    S.catalog.googleImage = (j.models || []).map(m => String(m.name).replace(/^models\//, '')).filter(id => /^gemini-[\d.]+-flash-image(-preview)?$/.test(id)).slice(0, 1);
     return (j.models || [])
       .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
       .map(m => ({ id: String(m.name).replace(/^models\//, ''), name: m.displayName }))
@@ -1882,7 +1889,7 @@ async function relayCall(path, body, signal) {
 function relayExplain(e, what) {
   if (e.name === 'AbortError') return 'stopped';
   if (e.status === 404) return 'your relay is an older version. Update it: paste the new worker.js (Settings → Validate → guide).';
-  if (e.status === 501) return 'screenshots are not set up on your relay yet (guide, step 5).';
+  if (e.status === 501) return what === 'image' ? 'making pictures is not set up on your relay yet (guide, step 6).' : 'screenshots are not set up on your relay yet (guide, step 5).';
   if (e.status === 403 && /only works for the MAGI/i.test(e.message)) return 'your relay refused MAGI (check ALLOWED_ORIGINS in worker.js).';
   if (e instanceof TypeError) return "couldn't reach your relay. Check its address in Settings.";
   return e.message || String(e);
@@ -1892,8 +1899,9 @@ async function relayCheck() {
   toast('Checking relay…');
   try {
     const j = await relayCall('/status');
-    S.settings.relayInfo = { at: Date.now(), version: j.version, render: !!j.render };
-    toast(j.render ? 'Relay ready: page checks ✓ screenshots ✓' : 'Relay ready for page checks ✓. Screenshots are not set up yet (guide step 5).', 5000);
+    S.settings.relayInfo = { at: Date.now(), version: j.version, render: !!j.render, image: !!j.image };
+    const missing = [!j.render && 'screenshots (guide step 5)', !j.image && 'pictures (guide step 6)'].filter(Boolean);
+    toast(`Relay ready: page checks ✓${j.render ? ' screenshots ✓' : ''}${j.image ? ' pictures ✓' : ''}${missing.length ? '. Not set up yet: ' + missing.join(', ') + '.' : ''}`, 6000);
   } catch (e) {
     S.settings.relayInfo = { at: Date.now(), version: e.status === 404 ? 1 : 0, error: relayExplain(e) };
     toast('Relay: ' + relayExplain(e), 7000);
@@ -1904,7 +1912,7 @@ function relayStatusHTML() {
   const r = S.settings.relayInfo;
   if (!relayURL()) return '<span class="muted">Not set up</span>';
   if (!r) return '<span class="muted">Not checked yet</span>';
-  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'}`;
+  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'} ${r.image ? '<span class="ok">✓ Pictures</span>' : '<span class="err">✗ Pictures</span>'}`;
   if (r.version === 1) return '<span class="err">Needs updating</span>';
   return `<span class="err">✗ ${esc(r.error || 'Not reachable')}</span>`;
 }
@@ -2421,6 +2429,402 @@ function validateSetupHTML() {
   return h;
 }
 
+// ---------------------------------------------------------------- create (images)
+// The panel art-directs: every seat proposes a concept, the moderator shortlists 3, a fast model drafts them,
+// models that can see judge the drafts, the moderator writes the final prompt, the best model renders it full size
+// (starting from the winning draft), and a seeing model checks the final really is better.
+const IMG = {
+  'flux-1-schnell': { name: 'FLUX.1 schnell', square: true },
+  'flux-2-klein-4b': { name: 'FLUX.2 klein 4B' },
+  'flux-2-klein-9b': { name: 'FLUX.2 klein 9B' },
+};
+const ASPECTS = { square: [1024, 1024, 'Square'], wide: [1344, 768, 'Wide'], tall: [768, 1344, 'Tall'], banner: [1536, 512, 'Banner'] };
+const PURPOSES = [
+  ['logo', 'Logo symbol', 'square'], ['profile', 'Profile picture', 'square'], ['post', 'Social post', 'square'],
+  ['banner', 'Banner / header', 'banner'], ['hero', 'Website image', 'wide'], ['story', 'Story / phone', 'tall'], ['icon', 'App icon', 'square'], ['other', 'Anything', 'square'],
+];
+const DAILY_UNITS = 10000;
+const utcDay = () => new Date().toISOString().slice(0, 10);
+function unitsUsed() { const u = S.settings.imgUsage; return u?.day === utcDay() ? u.n : 0; }
+function addUnits(n) { S.settings.imgUsage = { day: utcDay(), n: Math.round(unitsUsed() + n) }; saveSettings(); }
+/** Cloudflare's own price list, in "neurons" (10,000 free a day). */
+function unitsFor(model, w, h, refs = 0) {
+  const tiles = Math.ceil(w / 512) * Math.ceil(h / 512), mp = (w * h) / 1048576;
+  if (model === 'flux-1-schnell') return 4 * 4.8 + 4 * 9.6;
+  if (model === 'flux-2-klein-4b') return tiles * 26.05 + refs * 5.37;
+  if (model === 'flux-2-klein-9b') return 1363.64 + Math.max(0, Math.ceil(mp - 1)) * 181.82 + refs * 181.82;
+  return 0;
+}
+function runCost(aspect, quality, refs) {
+  const [w, h] = ASPECTS[aspect] || ASPECTS.square;
+  let n = 3 * unitsFor('flux-2-klein-4b', w, h, refs) + (aspect === 'square' ? unitsFor('flux-1-schnell') : 0);
+  if (quality === 'best') n += unitsFor('flux-2-klein-9b', w, h, refs + 1);
+  return Math.round(n);
+}
+/** Shrink a picture (data URL) so its longest side is at most max px. */
+function shrinkImage(src, max = 512, type = 'image/jpeg', q = 0.86) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height);
+      resolve(c.toDataURL(type, q));
+    };
+    im.onerror = () => reject(new Error('Could not read that picture'));
+    im.src = src;
+  });
+}
+const fileToDataURL = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(f); });
+function dataURLToFile(src, name) {
+  const [head, b64] = src.split(','), type = (head.match(/data:([^;]+)/) || [])[1] || 'image/png';
+  const bin = atob(b64), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return new File([u], `${name}.${type.split('/')[1].replace('jpeg', 'jpg')}`, { type });
+}
+
+function saveImage(img) {
+  const name = 'magi-' + (img.title || 'picture').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  return shareFile(dataURLToFile(img.src, name || 'magi-picture'), img.title || 'MAGI picture');
+}
+/** Free image models from other providers, used as extra competitors when your plan allows them. */
+function extraImageModels() {
+  const out = [];
+  if (S.settings.keys.openrouter) for (const id of S.catalog.orImage || []) out.push({ provider: 'openrouter', id, name: prettyName(id) + ' (OpenRouter)', ref: 'img:openrouter|' + id });
+  if (S.settings.keys.google) for (const id of S.catalog.googleImage || []) out.push({ provider: 'google', id, name: prettyName(id) + ' (Google)', ref: 'img:google|' + id });
+  return out.filter(m => !benched(m.ref)).slice(0, 2);
+}
+async function providerImage(m, prompt, refs, signal) {
+  const key = S.settings.keys[m.provider];
+  if (m.provider === 'google') {
+    const parts = [{ text: prompt }, ...refs.map(r => { const [h, d] = r.split(','); return { inline_data: { mime_type: h.slice(5, h.indexOf(';')), data: d } }; })];
+    const res = await fetch(`${PROVIDERS.google.base}/models/${encodeURIComponent(m.id)}:generateContent`, {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }),
+    });
+    let j = null; try { j = await res.json(); } catch {}
+    if (!res.ok) throw apiError(res.status, j, `${res.status} ${res.statusText}`);
+    const p = (j.candidates?.[0]?.content?.parts || []).find(x => x.inlineData || x.inline_data);
+    const d = p && (p.inlineData || p.inline_data);
+    if (!d) throw new Error('No picture in the reply');
+    return `data:${d.mimeType || d.mime_type || 'image/png'};base64,${d.data}`;
+  }
+  const content = refs.length ? [{ type: 'text', text: prompt }, ...refs.map(u => ({ type: 'image_url', image_url: { url: u } }))] : prompt;
+  const res = await fetch(PROVIDERS.openrouter.base + '/chat/completions', {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key, 'HTTP-Referer': location.origin, 'X-Title': 'MAGI' },
+    body: JSON.stringify({ model: m.id, messages: [{ role: 'user', content }], modalities: ['image', 'text'] }),
+  });
+  let j = null; try { j = await res.json(); } catch {}
+  if (!res.ok) throw apiError(res.status, j, `${res.status} ${res.statusText}`);
+  const url = j.choices?.[0]?.message?.images?.[0]?.image_url?.url;
+  if (!url) throw new Error('No picture in the reply');
+  return url;
+}
+/** Render one picture into img (a record in rec.images). Falls back from FLUX.2 klein 4B to FLUX.1 schnell for squares. */
+async function renderImage(rec, img, refs = []) {
+  const sig = S.run?.ctrl.signal;
+  img.status = 'working'; img.error = ''; refresh(rec);
+  const chain = img.extra ? [img.extra] : img.model === 'flux-2-klein-4b' && rec.aspect === 'square' ? ['flux-2-klein-4b', 'flux-1-schnell'] : [img.model];
+  for (const model of chain) {
+    try {
+      if (typeof model === 'object') img.src = await providerImage(model, img.prompt, refs, sig);
+      else {
+        const j = await relayCall('/image', { model, prompt: img.prompt, width: img.w, height: img.h, seed: img.seed, refs }, sig);
+        img.src = j.image; addUnits(unitsFor(model, img.w, img.h, refs.length));
+      }
+      img.model = typeof model === 'object' ? model.ref : model;
+      img.modelName = typeof model === 'object' ? model.name : IMG[model].name;
+      img.status = 'done'; refresh(rec); DB.put(rec).catch(() => {});
+      return true;
+    } catch (e) {
+      if (S.run?.stopped || e.name === 'AbortError') { img.status = 'stopped'; refresh(rec); return false; }
+      if (typeof model === 'object') { const f = classify(e); bench(model.ref, f); img.error = `${model.name} ${f.label}`; }
+      else img.error = relayExplain(e, 'image');
+      if (e.status === 429 || e.status === 501 || e.status === 404) break; // out of free images, or not set up: other Cloudflare models won't work either
+    }
+  }
+  img.status = 'failed'; refresh(rec);
+  return false;
+}
+
+// ---- prompts
+function createSys(rec, role) {
+  const p = PURPOSES.find(x => x[0] === rec.purpose) || PURPOSES[PURPOSES.length - 1];
+  const [w, h, shape] = ASPECTS[rec.aspect];
+  return [
+    role,
+    dateNote(),
+    `What the person needs: ${p[1]}, ${shape.toLowerCase()} (${w}×${h}).`,
+    'How these image models work: they follow concrete visual description best. Describe the subject, composition and framing, style or medium, lighting, colour palette (name 2–4 colours), mood, and background. Put the most important things first. No negative phrasing ("no X"): say what you want instead.',
+    rec.purpose === 'logo' || rec.purpose === 'icon'
+      ? 'This is a logo or icon: ask for a single bold, simple symbol, centred, flat or minimal, on a plain background, recognisable at small sizes. NO letters or words in the image (the name is added afterwards as real text).'
+      : 'Text in images is the weak spot of these models: avoid lettering unless the brief asks for specific words, and then use at most 3 short words, quoted exactly.',
+    rec.refs?.length ? `The person attached ${rec.refs.length} reference picture${rec.refs.length > 1 ? 's' : ''}. The image model will receive ${rec.refs.length > 1 ? 'them as "image 0" and "image 1"' : 'it as "image 0"'}, so prompts may refer to ${rec.refs.length > 1 ? 'them' : 'it'} that way (e.g. "in the style of image 0").` : '',
+  ].filter(Boolean).join('\n');
+}
+function conceptMessages(rec, seat) {
+  const sys = createSys(rec, `You are ${seat.label}, one of several AI models from different companies acting as art directors for ONE image. Propose your own distinct idea: do not play it safe, but stay true to the brief.`) +
+    `\n- Keep it under ${Math.max(150, words(rec))} words.`;
+  const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nReply in exactly this format:\n## Concept\n(a short title)\n## Prompt\n(the full image prompt, 40–120 words, one paragraph)\n## Why\n(1–2 sentences: why this works for the purpose)`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: rec.refs?.length && canSee(seat) ? [{ type: 'text', text: user + '\n\n(The reference pictures are attached.)' }, ...rec.refs.map(u => ({ type: 'image_url', image_url: { url: u } }))] : user }];
+}
+function directorMessages(rec) {
+  const ideas = (rec.feed[0]?.turns || []).filter(t => t.status === 'done').map(t => `### ${t.label}\n${t.text}`).join('\n\n');
+  const sys = createSys(rec, 'You are the art director. Several AI models proposed concepts for one image. Pick the 3 strongest and most DIFFERENT directions (you may merge or sharpen ideas) and rewrite each prompt so the image model gets it right.');
+  const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nTHE PROPOSALS:\n\n${ideas}\n\nReply in exactly this format, nothing else:\n=== CONCEPT 1: short title ===\n(the improved prompt, 50–120 words)\n=== CONCEPT 2: short title ===\n(prompt)\n=== CONCEPT 3: short title ===\n(prompt)\n=== WHY ===\n(one line per concept: which seat's idea it builds on, and why it made the cut)`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+function parseConcepts(text) {
+  const out = [], re = /^\s*[*#]*\s*===\s*CONCEPT\s*(\d)\s*:?\s*(.*?)\s*===\s*[*]*\s*$/gim;
+  const marks = [...String(text).matchAll(re)];
+  marks.forEach((m, i) => {
+    const end = i + 1 < marks.length ? marks[i + 1].index : (text.search(/^\s*===\s*WHY\s*===/im) > m.index ? text.search(/^\s*===\s*WHY\s*===/im) : text.length);
+    const prompt = text.slice(m.index + m[0].length, end).trim().replace(/^PROMPT:\s*/i, '');
+    if (prompt.length > 20) out.push({ title: m[2].replace(/[*_]/g, '').trim() || `Concept ${m[1]}`, prompt: prompt.slice(0, 1800) });
+  });
+  return out.slice(0, 3);
+}
+const draftsOf = rec => (rec.images || []).filter(i => i.kind === 'draft');
+function critiqueMessages(rec, seat, shots) {
+  const ds = draftsOf(rec).filter(d => d.status === 'done');
+  const sys = createSys(rec, `You are ${seat.label}, judging draft images for the brief below, together with other AI models.`) +
+    '\n- Judge only what you can actually see. If you cannot see the images, reply with exactly: CANNOT SEE';
+  const list = ds.map((d, i) => `Draft ${i + 1}: "${d.title}" (made by ${d.modelName})`).join('\n');
+  const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nThe drafts are attached in this order:\n${list}\n\n` +
+    'Judge them for: fit to the brief and purpose, composition, how striking and memorable it is, mistakes (garbled text, extra fingers, warped faces or objects, artefacts), and whether it still works small (thumbnail / phone).\n' +
+    `Reply in Markdown:\n## Ranking\n(best first: "Draft N: one line why")\n## Fixes for the best one\n(bullets: exactly what to change in the final version)\n## Scores\n${ds.map((d, i) => `Draft ${i + 1}: N/10`).join('\n')}`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: [{ type: 'text', text: user }, ...shots.map(u => ({ type: 'image_url', image_url: { url: u } }))] }];
+}
+function finalPromptMessages(rec) {
+  const ds = draftsOf(rec).filter(d => d.status === 'done');
+  const crit = (rec.feed.find(r => r.kind === 'critique')?.turns || []).filter(t => t.status === 'done' && !/CANNOT SEE/i.test(t.text)).map(t => `### ${t.label}\n${t.text}`).join('\n\n');
+  const refNote = rec.refs?.length ? ` The person's reference picture${rec.refs.length > 1 ? 's are' : ' is'} sent as image 1${rec.refs.length > 1 ? ' and image 2' : ''}.` : '';
+  const sys = createSys(rec, 'You are the art director, writing the prompt for the FINAL, full-quality image.');
+  const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nTHE DRAFTS:\n${ds.map((d, i) => `Draft ${i + 1}: "${d.title}" (${d.modelName})\nPrompt: ${d.prompt}`).join('\n\n')}\n\n` +
+    (crit ? `THE PANEL'S CRITIQUES:\n\n${crit}\n\n` : 'Nobody could look at the drafts, so choose from the prompts alone.\n\n') +
+    'Choose the winning draft (follow the critiques: the best average ranking). Then write the final prompt that keeps what works and fixes what the critiques found. ' +
+    `If you set REFERENCE: yes, the winning draft is sent to the image model as "image 0", so write the prompt as an instruction about image 0 (e.g. "Recreate image 0 at higher quality, keeping its composition, but …").${refNote}\n\n` +
+    'Reply in exactly this format:\nWINNER: N\nREFERENCE: yes or no (yes = start from the winning draft; no = start fresh from the prompt)\n===FINAL PROMPT===\n(the final prompt, 60–150 words)\n===NOTES===\n(2–3 lines: why this draft won and what the final changes)';
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+function checkMessages(rec, seat, draftShot, finalShot) {
+  const sys = createSys(rec, `You are ${seat.label}, doing the final quality check on an image.`) + '\n- Judge only what you can see. If you cannot see the images, reply with exactly: CANNOT SEE';
+  const user = `THE BRIEF:\n"""\n${rec.question}\n"""\n\nTwo pictures are attached: first the DRAFT, then the FINAL (made from an improved prompt). Which is better for the brief?\nReply in exactly this format:\nBETTER: FINAL or DRAFT\n## Why\n(2–3 sentences)\n## Still to fix\n(bullets, or "Nothing")`;
+  return [{ role: 'system', content: sys }, { role: 'user', content: [{ type: 'text', text: user }, { type: 'image_url', image_url: { url: draftShot } }, { type: 'image_url', image_url: { url: finalShot } }] }];
+}
+
+async function startCreate() {
+  if (S.run) return toast('Something is already running');
+  const q = S.draft.trim();
+  if (!q) return toast('Describe the picture you want first');
+  if (!relayURL()) { toast('Create needs your free relay. Add its address in Settings → Validate.', 5000); return switchTab('settings'); }
+  if (S.settings.relayInfo && !S.settings.relayInfo.image) { toast('Your relay is not set up for images yet: see the guide, step 6. Then tap Check relay in Settings.', 7000); }
+  if (!availableModels().length && !Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key first'); return switchTab('settings'); }
+  const cost = runCost(S.cAspect, S.cQuality, S.cRefs.length);
+  if (unitsUsed() + cost > DAILY_UNITS && !confirm(`This run needs about ${cost.toLocaleString()} of today's free image allowance, and about ${Math.max(0, DAILY_UNITS - unitsUsed()).toLocaleString()} is left. Some pictures may fail until midnight UTC. Try anyway?`)) return;
+  const btn = $('#startBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
+  if (catalogStale()) await refreshCatalog();
+  const plan = planTable();
+  const seats = plan.seats.map((m, i) => m && seatFromModel(m, i)).filter(Boolean);
+  if (seats.length < 2) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Start creating'; }
+    return toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
+  }
+  const rec = {
+    id: uid(), createdAt: Date.now(), kind: 'create', question: q, purpose: S.cPurpose, aspect: S.cAspect, quality: S.cQuality, refs: [...S.cRefs],
+    rounds: 1, words: LENGTHS[S.settings.length] || 250, devil: false, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: S.settings.compact,
+    seats, moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Art director', color: MOD_COLOR } : null,
+    notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', images: [], pick: null,
+  };
+  S.draft = ''; S.cRefs = [];
+  S.current = rec; S.open.clear();
+  await DB.put(rec);
+  window.scrollTo(0, 0);
+  runCreate(rec);
+}
+const seeingSeats = rec => rec.seats.filter(s => s.status === 'active' && canSee(s));
+async function runCreate(rec) {
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true); render();
+  const stopped = () => !S.run || S.run.stopped;
+  const turnFor = (seat, label) => ({ id: uid(), seatIdx: seat.idx, label: label || seat.label, color: seat.color, text: '', status: 'streaming', notes: [] });
+  try {
+    const [W, H] = ASPECTS[rec.aspect];
+    // 1. concepts
+    const r1 = { n: 1, kind: 'concepts', title: 'Concepts (everyone at once)', turns: [] };
+    rec.feed.push(r1);
+    await Promise.all(rec.seats.filter(s => s.status === 'active').map(seat => { const t = turnFor(seat); r1.turns.push(t); return runTurn(rec, seat, t, () => conceptMessages(rec, seat), 1); }));
+    if (stopped()) return;
+    const ideas = r1.turns.filter(t => t.status === 'done');
+    if (!ideas.length) { rec.notices.push('No model managed to propose a concept.'); return; }
+    // 2. shortlist
+    let concepts = [];
+    if (rec.moderator) {
+      const r2 = { n: 2, kind: 'director', title: "Art director's shortlist", turns: [] };
+      rec.feed.push(r2);
+      const t = turnFor(rec.moderator, 'Art director'); t.color = MOD_COLOR; r2.turns.push(t);
+      rec.moderator.status = 'active';
+      if (await runTurn(rec, rec.moderator, t, () => directorMessages(rec), 2, { temperature: 0.5 })) concepts = parseConcepts(t.text);
+    }
+    if (stopped()) return;
+    if (!concepts.length) { // fall back to the seats' own prompts
+      concepts = ideas.slice(0, 3).map(t => ({ title: ((t.text.match(/##\s*Concept\s*\n+(.+)/i) || [])[1] || t.label).replace(/[*_]/g, '').trim(), prompt: ((t.text.match(/##\s*Prompt\s*\n+([\s\S]*?)(?=\n##|$)/i) || [])[1] || t.text).trim().slice(0, 1800) }));
+      rec.notices.push("The art director's shortlist couldn't be read, so the seats' own prompts were used.");
+    }
+    // 3. drafts
+    const refs = rec.refs || [];
+    concepts.forEach((c, i) => rec.images.push({ id: uid(), kind: 'draft', title: c.title, prompt: c.prompt, model: 'flux-2-klein-4b', w: W, h: H, seed: Math.floor(Math.random() * 1e9), status: 'waiting', n: i + 1 }));
+    for (const m of extraImageModels()) rec.images.push({ id: uid(), kind: 'draft', title: concepts[0].title, prompt: concepts[0].prompt, extra: m, model: m.ref, modelName: m.name, w: W, h: H, status: 'waiting', n: 1 });
+    rec.stage = 'drafts'; render();
+    await Promise.all(draftsOf(rec).map(d => renderImage(rec, d, refs)));
+    if (stopped()) return;
+    const ok = draftsOf(rec).filter(d => d.status === 'done');
+    if (!ok.length) { rec.notices.push('No draft could be made: ' + (draftsOf(rec)[0]?.error || 'the image models failed') + '.'); return; }
+    // 4. critique by the models that can see
+    const shots = await Promise.all(ok.map(d => shrinkImage(d.src, 512)));
+    let judges = seeingSeats(rec);
+    if (!judges.length && rec.moderator && canSee(rec.moderator)) judges = [rec.moderator];
+    if (judges.length) {
+      const r3 = { n: 3, kind: 'critique', title: 'Critique of the drafts', turns: [] };
+      rec.feed.push(r3); render();
+      await Promise.all(judges.map(seat => { const t = turnFor(seat); if (seat.idx === 'M') { t.label = 'Art director'; t.color = MOD_COLOR; } r3.turns.push(t); return runTurn(rec, seat, t, () => critiqueMessages(rec, seat, shots), 3, { temperature: 0.3 }); }));
+      for (const t of r3.turns) if (/^\s*CANNOT SEE/i.test(t.text)) t.notes.push("This model couldn't see the pictures, so its answer is ignored.");
+    } else rec.notices.push('None of the models at the table can look at pictures right now, so the drafts were judged from their prompts only.');
+    if (stopped()) return;
+    // 5. winner + final prompt
+    let winner = ok[0], useRef = true, finalPrompt = '';
+    if (rec.moderator) {
+      const r4 = { n: 4, kind: 'final', title: 'Final prompt', turns: [] };
+      rec.feed.push(r4);
+      const t = turnFor(rec.moderator, 'Art director'); t.color = MOD_COLOR; r4.turns.push(t);
+      if (await runTurn(rec, rec.moderator, t, () => finalPromptMessages(rec), 4, { temperature: 0.4 })) {
+        const n = Number((t.text.match(/WINNER:\s*\**\s*(?:Draft\s*)?(\d)/i) || [])[1]);
+        if (ok[n - 1]) winner = ok[n - 1];
+        useRef = !/REFERENCE:\s*\**\s*no/i.test(t.text);
+        finalPrompt = ((t.text.split(/^\s*[*#]*\s*={3,}\s*FINAL PROMPT\s*={3,}\s*[*]*\s*$/im)[1] || '').split(NOTES_MARK)[0] || '').trim().slice(0, 1800);
+      }
+    }
+    if (stopped()) return;
+    winner.winner = true; rec.pick = winner.id;
+    if (rec.quality !== 'best' || !finalPrompt) { if (rec.quality === 'best') rec.notices.push('No final prompt was written, so the winning draft is the result.'); return; }
+    // 6. final render, starting from the winning draft
+    const fin = { id: uid(), kind: 'final', title: 'Final', prompt: finalPrompt, model: 'flux-2-klein-9b', w: W, h: H, seed: Math.floor(Math.random() * 1e9), status: 'waiting', fromDraft: useRef ? winner.id : null };
+    rec.images.push(fin); rec.stage = 'final'; render();
+    const finRefs = [...(useRef ? [await shrinkImage(winner.src, 512)] : []), ...refs].slice(0, 4);
+    if (!await renderImage(rec, fin, finRefs)) { rec.notices.push(`The final picture couldn't be made (${fin.error}). The winning draft is the result.`); return; }
+    rec.pick = fin.id;
+    // 7. is the final really better?
+    const checker = seeingSeats(rec).sort((a, b) => modelScore(b) - modelScore(a))[0] || (rec.moderator && canSee(rec.moderator) ? rec.moderator : null);
+    if (checker && !stopped()) {
+      const r5 = { n: 5, kind: 'check', title: 'Final check', turns: [] };
+      rec.feed.push(r5);
+      const t = turnFor(checker); if (checker.idx === 'M') { t.label = 'Art director'; t.color = MOD_COLOR; } r5.turns.push(t);
+      const [a, b] = await Promise.all([shrinkImage(winner.src, 512), shrinkImage(fin.src, 512)]);
+      if (await runTurn(rec, checker, t, () => checkMessages(rec, checker, a, b), 5, { temperature: 0.2 }) && /BETTER:\s*\**\s*DRAFT/i.test(t.text)) {
+        rec.pick = winner.id;
+        t.notes.push('The checker preferred the draft, so the draft is shown as the result. The final is kept below.');
+      }
+    }
+  } catch (e) {
+    console.error(e);
+    rec.notices.push('Unexpected error: ' + (e.message || e));
+  } finally {
+    rec.stage = null;
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null; wakeLock(false); document.title = 'MAGI';
+    await DB.put(rec); render();
+  }
+}
+/** One more full-quality version of the picked image (new seed, same prompt). */
+async function anotherVersion(rec) {
+  if (S.run) return toast('Something is already running');
+  const base = rec.images.find(i => i.id === rec.pick);
+  if (!base) return;
+  // From a final: same prompt, new seed. From a draft you picked: redraw that draft at full quality.
+  const prompt = base.kind === 'final' ? base.prompt : `Recreate image 0 at higher quality and detail, keeping its composition, subject and colours. ${base.prompt}`;
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true);
+  const img = { id: uid(), kind: 'final', title: `Version ${rec.images.filter(i => i.kind === 'final').length + 1}`, prompt, model: 'flux-2-klein-9b', w: base.w, h: base.h, seed: Math.floor(Math.random() * 1e9), status: 'waiting', fromDraft: base.kind === 'final' ? base.fromDraft : base.id };
+  rec.images.push(img); render();
+  try {
+    const d = img.fromDraft && rec.images.find(i => i.id === img.fromDraft);
+    const refs = [...(d ? [await shrinkImage(d.src, 512)] : []), ...(rec.refs || [])].slice(0, 4);
+    if (await renderImage(rec, img, refs)) { rec.pick = img.id; toast('New version ready'); }
+    else toast('Could not make it: ' + img.error, 5000);
+  } finally {
+    rec.status = 'done'; S.run = null; wakeLock(false);
+    await DB.put(rec); render();
+  }
+}
+
+// ---- screens
+function imageCardHTML(rec, i, big = false) {
+  const label = i.kind === 'final' ? i.title : `Draft ${draftsOf(rec).indexOf(i) + 1}: ${i.title}`;
+  const tag = [i.id === rec.pick ? '★ MAGI\'s pick' : '', i.winner ? 'winning draft' : ''].filter(Boolean).join(' · ');
+  const body = i.status === 'done' ? `<img src="${i.src}" alt="${esc(label)}" data-zoom="${i.id}">`
+    : i.status === 'failed' ? `<div class="imgph err">✗ ${esc(i.error || 'Failed')}</div>`
+    : i.status === 'stopped' ? '<div class="imgph">Stopped</div>'
+    : `<div class="imgph"><span class="pulse"></span> ${i.status === 'working' ? 'Drawing…' : 'Waiting…'}</div>`;
+  return `<figure class="imgcard${big ? ' big' : ''}${S.open.has('img:' + i.id) ? ' open' : ''}">${body}
+    <figcaption><b>${esc(label)}</b>${tag ? ` <span class="pick">${tag}</span>` : ''}<span class="small muted">${esc(i.modelName || IMG[i.model]?.name || '')}</span>
+    ${i.status === 'done' ? `<span class="row"><button class="btn sm" data-save="${i.id}">⬇ Save</button>${!big && i.id !== rec.pick ? `<button class="btn sm" data-pickimg="${i.id}">★ Use</button>` : ''}<button class="btn sm" data-prompt="${i.id}">Prompt</button></span>` : ''}</figcaption></figure>`;
+}
+function createHTML(rec) {
+  const running = S.run && S.run.rec === rec;
+  const p = PURPOSES.find(x => x[0] === rec.purpose);
+  const pick = rec.images?.find(i => i.id === rec.pick);
+  const fin = rec.images?.filter(i => i.kind === 'final') || [];
+  let h = '';
+  if (pick && !running) h += `<section class="verdict"><div class="vh">🎨 RESULT</div>${imageCardHTML(rec, pick, true)}</section>`;
+  else if (fin.length && running) h += `<section class="verdict"><div class="vh">🎨 FINAL</div>${fin.map(i => imageCardHTML(rec, i, true)).join('')}</section>`;
+  h += `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🎨 create · ${esc(p ? p[1] : '')} · ${esc(ASPECTS[rec.aspect][2])} · ${rec.quality === 'best' ? 'best quality' : 'fast (drafts only)'}</div>
+    <div class="q">${esc(rec.question)}</div>
+    ${rec.refs?.length ? `<div class="refs">${rec.refs.map(u => `<img src="${u}" alt="reference">`).join('')}</div>` : ''}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}</span>`).join('')}
+    ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Art director: ${esc(rec.moderator.name)}${canSee(rec.moderator) ? ' 👁' : ''}</span>` : ''}</div></div>`;
+  h += '<!--ACTIONS-->';
+  for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  const others = [...fin.filter(i => i !== pick && !(running)), ...draftsOf(rec).filter(i => i !== pick)];
+  if (others.length || (running && draftsOf(rec).length)) h += `<div class="round-h">${running && rec.stage === 'drafts' ? 'Drafting…' : 'All versions'}</div><div class="gallery">${(running ? draftsOf(rec) : others).map(i => imageCardHTML(rec, i)).join('')}</div>`;
+  const actions = [];
+  if (!running) {
+    if (pick) actions.push('<button class="btn primary" data-act="imgAgain">🔁 Another version</button>');
+    actions.push('<button class="btn" data-act="share">Share notes</button>');
+    actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
+    actions.push('<button class="btn" data-act="reask">Create again</button>');
+  }
+  h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
+  if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the panel got there</div>`;
+  for (const r of rec.feed) {
+    h += `<div class="round-h">Step ${r.n} · ${esc(r.title)}</div>`;
+    h += r.turns.map(turnHTML).join('');
+  }
+  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  return h;
+}
+function createSetupHTML() {
+  const used = unitsUsed(), cost = runCost(S.cAspect, S.cQuality, S.cRefs.length);
+  let h = `<div class="card">
+    <textarea id="question" placeholder="Describe the picture you want…&#10;e.g. A logo symbol for my sourdough bakery 'Sweet Crumbs': warm, hand-made feel, wheat and a rising sun"></textarea>
+    <div class="small muted" style="margin:10px 0 6px">What is it for?</div>
+    <div class="row wrap">${PURPOSES.map(([k, l]) => `<button class="btn sm${S.cPurpose === k ? ' on' : ''}" data-cpurpose="${k}">${esc(l)}</button>`).join('')}</div>
+    <div class="small muted" style="margin:12px 0 6px">Shape</div>
+    <div class="seg">${Object.entries(ASPECTS).map(([k, a]) => `<button data-caspect="${k}" class="${S.cAspect === k ? 'on' : ''}">${a[2]}</button>`).join('')}</div>
+    <div class="small muted" style="margin:12px 0 6px">Quality</div>
+    <div class="seg"><button data-cquality="best" class="${S.cQuality === 'best' ? 'on' : ''}">Best (drafts + final)</button><button data-cquality="fast" class="${S.cQuality === 'fast' ? 'on' : ''}">Fast (drafts only)</button></div>
+    <div class="small muted" style="margin:12px 0 6px">Reference pictures (optional, up to 2): a style, a product, a face, an old logo…</div>
+    <div class="refs">${S.cRefs.map((u, i) => `<span class="refwrap"><img src="${u}" alt="reference"><button class="refx" data-refx="${i}">×</button></span>`).join('')}
+      ${S.cRefs.length < 2 ? '<label class="btn sm">＋ Add picture<input type="file" id="cRef" accept="image/*" hidden></label>' : ''}</div>
+  </div>`;
+  if (!relayURL()) h += `<div class="card warn"><b>Create needs your relay.</b> The same free Cloudflare Worker draws the pictures with Cloudflare's free image models. <button class="btn sm" data-act="goSettings">Set it up</button></div>`;
+  else if (S.settings.relayInfo && !S.settings.relayInfo.image) h += `<div class="card warn"><b>Your relay can't make images yet.</b> Paste in the new relay code and add the Workers AI binding (guide step 6), then tap Check relay in Settings. <a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Guide ↗</a></div>`;
+  h += `<p class="small muted" style="margin:6px 2px 0">Every seat proposes a concept, the art director shortlists 3, a fast model drafts them, the models that can see judge the drafts, and the best model renders the winner at full quality. This run uses about ${cost.toLocaleString()} of your ${DAILY_UNITS.toLocaleString()} free image units today (${Math.max(0, DAILY_UNITS - used).toLocaleString()} left, resets at midnight UTC).</p>`;
+  return h;
+}
+
 // ---------------------------------------------------------------- failure prompt (modal)
 let modalChain = Promise.resolve();
 function askUser(rec, target, where, f) {
@@ -2505,12 +2909,12 @@ function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
   // The New button lives top right, on every screen except the empty start screen.
   const onSetup = S.tab === 'debate' && !S.current;
-  $('#topstatus').innerHTML = (S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating' }[S.run.rec.kind] || 'debating'}</span>` : '') +
+  $('#topstatus').innerHTML = (S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating', create: 'creating' }[S.run.rec.kind] || 'debating'}</span>` : '') +
     (onSetup ? '' : '<button class="btn sm newtop" data-act="newDebate">＋ New</button>');
   const main = $('#main');
   if (S.tab === 'settings') main.innerHTML = settingsHTML();
   else if (S.tab === 'history') main.innerHTML = historyHTML();
-  else main.innerHTML = S.current ? ({ build: buildHTML, validate: validateHTML }[S.current.kind] || debateHTML)(S.current) : setupHTML();
+  else main.innerHTML = S.current ? ({ build: buildHTML, validate: validateHTML, create: createHTML }[S.current.kind] || debateHTML)(S.current) : setupHTML();
   decorate();
   const ta = $('#question');
   if (ta) ta.value = S.draft;
@@ -2559,14 +2963,14 @@ function setupHTML() {
       <p class="muted small">To start, add at least one free API key (two or more works best). It takes about 2 minutes per provider, and keys stay on this iPhone.</p>
       <button class="btn primary block" data-act="goSettings">Add free API keys</button></div>`;
   }
-  const build = S.mode === 'build', val = S.mode === 'validate';
-  h += `<div class="seg" style="margin:14px 0 4px"><button data-mode="debate" class="${S.mode === 'debate' ? 'on' : ''}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button><button data-mode="validate" class="${val ? 'on' : ''}">🔎 Validate</button></div>
-    <h1>${build ? 'New build' : val ? 'Validate a page' : 'New debate'}</h1>
-    ${val ? validateSetupHTML() : `<div class="card">${build
+  const build = S.mode === 'build', val = S.mode === 'validate', cre = S.mode === 'create';
+  h += `<div class="seg modes" style="margin:14px 0 4px"><button data-mode="debate" class="${S.mode === 'debate' ? 'on' : ''}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button><button data-mode="validate" class="${val ? 'on' : ''}">🔎 Validate</button><button data-mode="create" class="${cre ? 'on' : ''}">🎨 Create</button></div>
+    <h1>${build ? 'New build' : val ? 'Validate a page' : cre ? 'Create a picture' : 'New debate'}</h1>
+    ${val ? validateSetupHTML() : cre ? createSetupHTML() : `<div class="card">${build
       ? `<textarea id="question" placeholder="Describe your idea and what the team should produce…&#10;e.g. A website for my bakery with online pre-orders. Write a step-by-step build and deployment guide."></textarea>${buildPresetsHTML('question')}
          <p class="small muted" style="margin:8px 0 0">The first seat writes a draft, each seat after it rewrites and improves the whole document, then everyone reviews it and the editor writes the final version.</p>`
       : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}</div>`}
-    <h2>${val ? 'The panel' : 'At the table'}</h2><div class="card">`;
+    <h2>${val || cre ? 'The panel' : 'At the table'}</h2><div class="card">`;
   if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
@@ -2575,21 +2979,24 @@ function setupHTML() {
   }
   h += `<div class="seat" style="--c:${MOD_COLOR}"><span class="dot"></span><span class="lbl">Moderator</span>
       <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${prov(plan.moderator.provider).short})` : 'Auto')}</select></div>`;
+  if (cre) h += `<p class="small muted" style="margin:6px 0 0">The moderator is the art director. 👁 = can look at pictures: these models judge the drafts. ${[...plan.seats, plan.moderator].filter(m => m && canSee(m)).length ? '' : '<b>None of these can see pictures right now</b>, so drafts are judged from their prompts only.'}</p>`;
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
     <h2>Options</h2><div class="card">
-      <div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : val ? 'Rounds (1 = independent reviews only; 2 or more adds challenge rounds)' : 'Rounds (1 = opening statements only)'}</div>
-      <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>
+      ${cre ? '' : `<div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : val ? 'Rounds (1 = independent reviews only; 2 or more adds challenge rounds)' : 'Rounds (1 = opening statements only)'}</div>
+      <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>`}
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
-      ${val ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
-      ${val ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
+      ${val || cre ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
+      ${val || cre ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
-    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : 'Start debate'}</button>
-    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''} · keep MAGI open while it runs</p>`;
+    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : cre ? 'createNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : cre ? 'Start creating' : 'Start debate'}</button>
+    <p class="small muted" style="text-align:center">${cre
+      ? `About ${plan.seats.filter(Boolean).length * 2 + 3} free requests + ${S.cQuality === 'best' ? 5 : 4} pictures`
+      : `About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''}`} · keep MAGI open while it runs</p>`;
   return h;
 }
 
@@ -2689,8 +3096,9 @@ function historyHTML() {
   for (const d of S.history) {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
     const sc = d.kind === 'validate' && overallOf(d);
-    const fu = d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
-    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
+    const thumb = d.kind === 'create' && d.images?.find(i => i.id === d.pick)?.src;
+    const fu = d.kind === 'create' ? '<span class="badge">create</span>' : d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
+    h += `<button class="hitem${thumb ? ' withthumb' : ''}" data-open="${d.id}">${thumb ? `<img class="hthumb" src="${thumb}" alt="">` : ''}<div class="hq">${d.kind === 'create' ? '🎨 ' : d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
       <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
   }
   h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
@@ -2702,7 +3110,7 @@ function benchHTML() {
   if (!list.length) return '';
   return `<div class="card warn" style="margin-top:12px"><b>Taking a break (${list.length})</b>
     <p class="small muted" style="margin:4px 0">These models failed recently, so Auto skips them until the time shown.</p>
-    <ul class="mlist">${list.map(([r, b]) => `<li><b>${esc(refName(r))}${r.startsWith('search:') ? ' (web search)' : ''}</b> (${esc(prov(r.replace(/^search:/, '').split('|')[0]).short)}): ${esc(b.why)}, until ${fmtDate(b.until)}<br><span style="overflow-wrap:anywhere">${esc(String(b.detail || '').slice(0, 160))}</span></li>`).join('')}</ul>
+    <ul class="mlist">${list.map(([r, b]) => `<li><b>${esc(refName(r))}${r.startsWith('search:') ? ' (web search)' : r.startsWith('img:') ? ' (pictures)' : ''}</b> (${esc(prov(r.replace(/^(search|img):/, '').split('|')[0]).short)}): ${esc(b.why)}, until ${fmtDate(b.until)}<br><span style="overflow-wrap:anywhere">${esc(String(b.detail || '').slice(0, 160))}</span></li>`).join('')}</ul>
     <button class="btn sm" data-act="unbench" style="margin-top:8px">Give them another chance</button></div>`;
 }
 function settingsHTML() {
@@ -2743,7 +3151,7 @@ function settingsHTML() {
       ${st.ghToken ? '<button class="btn sm" data-act="ghTest">Test</button><button class="btn sm danger" data-act="ghRemove">Remove</button>' : ''}</div></div>
     <h2>Validate</h2>
     <div class="card prov"><div class="row"><h3 class="grow">Your relay</h3><span class="status">${relayStatusHTML()}</span></div>
-      <p class="small muted" style="margin:4px 0 8px">Validate uses the same free Cloudflare relay as GitHub Models: it reads pages for MAGI (browsers block apps from reading other websites) and takes iPhone screenshots with Cloudflare's free Browser Run (about 10 minutes of browser time a day, roughly 100 checks). If you set the relay up before, paste in the new relay code (guide step 2). Screenshots need guide step 5.</p>
+      <p class="small muted" style="margin:4px 0 8px">Validate uses the same free Cloudflare relay as GitHub Models: it reads pages for MAGI (browsers block apps from reading other websites) and takes iPhone screenshots with Cloudflare's free Browser Run (about 10 minutes of browser time a day, roughly 100 checks). If you set the relay up before, paste in the new relay code (guide step 2). Screenshots need guide step 5. 🎨 Create draws pictures with Cloudflare's free image models through the same relay: guide step 6.</p>
       <div class="row"><input class="grow" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Relay address, e.g. magi-relay.you.workers.dev" data-relay="1" value="${esc(st.relay || '')}" style="flex:1;min-width:0"></div>
       <div class="row" style="margin-top:8px"><a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Relay setup guide ↗</a>${st.relay ? '<button class="btn sm" data-act="relayCheck">Check relay</button>' : ''}</div></div>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
@@ -3007,6 +3415,23 @@ document.addEventListener('click', async e => {
   if (t.closest('[data-copycode]')) { const pre = t.closest('pre'); return copyText(pre.querySelector('code')?.textContent || '', 'Code copied'); }
   const mode = t.closest('[data-mode]');
   if (mode) { S.mode = mode.dataset.mode; if (S.mode === 'validate') await loadHistory(); return render(); }
+  const cp = t.closest('[data-cpurpose]');
+  if (cp) { S.cPurpose = cp.dataset.cpurpose; S.cAspect = (PURPOSES.find(x => x[0] === S.cPurpose) || [])[2] || S.cAspect; return render(); }
+  const ca = t.closest('[data-caspect]');
+  if (ca) { S.cAspect = ca.dataset.caspect; return render(); }
+  const cq = t.closest('[data-cquality]');
+  if (cq) { S.cQuality = cq.dataset.cquality; return render(); }
+  const rx = t.closest('[data-refx]');
+  if (rx) { S.cRefs.splice(Number(rx.dataset.refx), 1); return render(); }
+  const imgOf = id => S.current?.images?.find(i => i.id === id);
+  const sv = t.closest('[data-save]');
+  if (sv) { const i = imgOf(sv.dataset.save); if (i?.src) return saveImage(i); return; }
+  const pk = t.closest('[data-pickimg]');
+  if (pk && S.current) { S.current.pick = pk.dataset.pickimg; DB.put(S.current).catch(() => {}); window.scrollTo({ top: 0, behavior: 'smooth' }); return render(); }
+  const pr = t.closest('[data-prompt]');
+  if (pr) { const i = imgOf(pr.dataset.prompt); if (i) return copyText(i.prompt, 'Prompt copied'); return; }
+  const zm = t.closest('[data-zoom]');
+  if (zm) { const k = 'img:' + zm.dataset.zoom; S.open.has(k) ? S.open.delete(k) : S.open.add(k); return render(); }
   const vp = t.closest('[data-vpick]');
   if (vp) {
     const sites = [];
@@ -3029,6 +3454,8 @@ document.addEventListener('click', async e => {
   const cur = S.current;
   if (act === 'buildNew') return startBuild(null);
   if (act === 'validateNew') return startValidate(null);
+  if (act === 'createNew') return startCreate();
+  if (act === 'imgAgain') return anotherVersion(cur);
   if (act === 'relayCheck') return relayCheck();
   if (act === 'shotZoom') { S.open.has('shot') ? S.open.delete('shot') : S.open.add('shot'); return render(); }
   if (act === 'fixIt') { S.buildDraft = fixItText(cur); S.followDraft = null; render(); $('#buildCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
@@ -3066,7 +3493,8 @@ document.addEventListener('click', async e => {
   if (act === 'reask') {
     const c = S.current;
     S.mode = c.kind || 'debate';
-    if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
+    if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cRefs = [...(c.refs || [])]; }
+    else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
     else S.draft = c.question;
     S.current = null; render(); return window.scrollTo(0, 0);
   }
@@ -3128,6 +3556,11 @@ document.addEventListener('change', async e => {
     return;
   }
   if (t.id === 'importFile' && t.files[0]) { await importData(t.files[0]); t.value = ''; }
+  if (t.id === 'cRef' && t.files[0]) {
+    try { const d = await shrinkImage(await fileToDataURL(t.files[0]), 512); if (S.cRefs.length < 2) S.cRefs.push(d); }
+    catch (er) { toast(er.message || 'Could not read that picture'); }
+    t.value = ''; return render();
+  }
 });
 
 // ---------------------------------------------------------------- boot

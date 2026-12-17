@@ -1,13 +1,14 @@
 # MAGI relay (free, about 5 minutes)
 
-A tiny Cloudflare Worker that does two jobs MAGI can't do from inside a browser:
+A tiny Cloudflare Worker that does three jobs MAGI can't do from inside a browser:
 
 - **GitHub Models:** GitHub won't answer requests that come straight from a web app, so the relay passes them on.
 - **Validate:** browsers don't let one website read another, so the relay reads the page you want checked (and its security settings) and takes an iPhone screenshot of it.
+- **🎨 Create:** draws pictures with Cloudflare's free FLUX image models (step 6).
 
 It runs on Cloudflare's free plan, stores nothing, and only MAGI can use it.
 
-> **Already have a relay?** Do step 2 again with the new code (Edit code → select all → paste → Deploy), then step 5 for screenshots. Your address stays the same.
+> **Already have a relay?** Do step 2 again with the new code (Edit code → select all → paste → Deploy), then step 5 for screenshots and step 6 for pictures. Your address stays the same.
 
 You can do all of this on your iPhone in Safari.
 
@@ -52,6 +53,17 @@ Validate works without this, but then the panel judges the look from the page co
 4. In MAGI → **Settings** → **Validate**, tap **Check relay**. It should say **✓ Page checks ✓ Screenshots**.
 
 The free plan includes 10 minutes of browser time a day. One screenshot takes a few seconds, so that's roughly 100 checks a day. When it runs out, Validate still runs, without the screenshot, until midnight UTC.
+
+## 6. Pictures for 🎨 Create (optional, free)
+Create uses Cloudflare's own image models (FLUX.2 klein and FLUX.1 schnell). You connect them to the Worker once; there is no key to copy.
+
+1. Open your `magi-relay` Worker → **Settings** → **Bindings** → **Add binding** (on some screens: **Add** → **Binding**).
+2. Pick **Workers AI** → **Add binding**.
+3. Set **Variable name** to exactly `AI` (capital letters) and tap **Add binding** / **Deploy**.
+4. Make sure the Worker has the new code from step 2 (it says "Images: ready" when you open the Worker's address in Safari).
+5. In MAGI → **Settings** → **Validate**, tap **Check relay**. It should now also say **✓ Pictures**.
+
+The free plan includes 10,000 "neurons" a day (resets at midnight UTC). One Create run in Best quality uses about 2,000 (three drafts at about 100 each, plus one full-quality final at about 1,700), so about 4–5 runs a day; Fast quality (drafts only) uses about 300–400. MAGI counts what you've used today and warns you before a run would go over. If it does run out, Cloudflare simply refuses more pictures until midnight UTC. Nothing is charged on the free plan.
 
 ## What Validate checks (and what it doesn't)
 - It reads the page like a visitor would: headers, links, scripts, forms, text, and the screenshot.

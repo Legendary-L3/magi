@@ -5,6 +5,7 @@
 // 2. Validate: a web app can't read other websites (browsers block it), so MAGI asks this Worker to
 //    look at a page for it: /inspect reads the page and its security headers, /render takes an
 //    iPhone-sized screenshot with Cloudflare's free Browser Run.
+// 3. Create: /image makes pictures with Cloudflare's free Workers AI image models (FLUX).
 //
 // It stores nothing and logs nothing. Your GitHub token passes through on each request and is never
 // saved. Only MAGI (the address below) may use it.
@@ -14,10 +15,16 @@ const ALLOWED_ORIGINS = ['https://legendary-l3.github.io'];
 
 const UPSTREAM = 'https://models.github.ai';
 const GITHUB_PATHS = /^\/(inference\/chat\/completions|catalog\/models)$/;
-const RELAY_VERSION = 2;
+const RELAY_VERSION = 3;
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
 const MAX_HTML = 400000; // characters of page source sent back to MAGI
 // Files that should never be public on a website. Checked only when you say the site is yours.
+// Image models MAGI may use (Workers AI). FLUX.2 models take a form; FLUX.1 schnell takes JSON and makes squares only.
+const IMAGE_MODELS = {
+  'flux-1-schnell': '@cf/black-forest-labs/flux-1-schnell',
+  'flux-2-klein-4b': '@cf/black-forest-labs/flux-2-klein-4b',
+  'flux-2-klein-9b': '@cf/black-forest-labs/flux-2-klein-9b',
+};
 const PROBES = ['/.git/HEAD', '/.git/config', '/.env', '/.DS_Store', '/robots.txt', '/sitemap.xml', '/.well-known/security.txt'];
 
 export default {
@@ -36,7 +43,7 @@ export default {
 
     // Opening the address in a browser shows that the relay is up.
     if (url.pathname === '/' && request.method === 'GET') {
-      return new Response(`MAGI relay is running (version ${RELAY_VERSION}). Screenshots: ${canRender(env) ? 'ready' : 'not set up'}. Paste this address into MAGI → Settings.`, {
+      return new Response(`MAGI relay is running (version ${RELAY_VERSION}). Screenshots: ${canRender(env) ? 'ready' : 'not set up'}. Images: ${env.AI?.run ? 'ready' : 'not set up'}. Paste this address into MAGI → Settings.`, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8', ...cors },
       });
     }
@@ -44,10 +51,11 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
 
     if (url.pathname === '/status' && request.method === 'GET') {
-      return json(200, { version: RELAY_VERSION, inspect: true, render: canRender(env) }, cors);
+      return json(200, { version: RELAY_VERSION, inspect: true, render: canRender(env), image: !!env.AI?.run }, cors);
     }
     if (url.pathname === '/inspect' && request.method === 'POST') return inspect(request, cors);
     if (url.pathname === '/render' && request.method === 'POST') return render(request, env, cors);
+    if (url.pathname === '/image' && request.method === 'POST') return image(request, env, cors);
 
     if (!GITHUB_PATHS.test(url.pathname)) return json(404, { error: { message: 'Unknown path.' } }, cors);
     if (!['GET', 'POST'].includes(request.method)) return json(405, { error: { message: 'Method not allowed.' } }, cors);
@@ -230,4 +238,42 @@ async function render(request, env, cors) {
     html: String(res.content || '').slice(0, MAX_HTML),
     status: j.meta?.status || null, title: j.meta?.title || '', ms: Number(used) || null,
   }, cors);
+}
+
+/** Make one picture. Body: { model, prompt, width, height, seed, refs: [data URLs, each under 512×512] }. */
+async function image(request, env, cors) {
+  if (!env.AI?.run) return json(501, { error: 'Image making is not set up on this relay yet (see the guide, step 6).' }, cors);
+  let body;
+  try { body = await request.json(); } catch { return json(400, { error: 'Send JSON: {"model": "…", "prompt": "…"}' }, cors); }
+  const model = IMAGE_MODELS[body.model];
+  if (!model) return json(400, { error: 'Unknown image model.' }, cors);
+  const prompt = String(body.prompt || '').trim().slice(0, 2000);
+  if (!prompt) return json(400, { error: 'The prompt is empty.' }, cors);
+  const size = n => String(Math.min(1920, Math.max(256, Math.round((Number(n) || 1024) / 16) * 16)));
+  let out;
+  try {
+    if (body.model === 'flux-1-schnell') out = await env.AI.run(model, { prompt, steps: 4 });
+    else {
+      const form = new FormData();
+      form.append('prompt', prompt);
+      form.append('width', size(body.width));
+      form.append('height', size(body.height));
+      if (Number.isInteger(body.seed)) form.append('seed', String(body.seed));
+      (Array.isArray(body.refs) ? body.refs : []).slice(0, 4).forEach((d, i) => {
+        const m = /^data:(image\/[\w+.-]+);base64,(.+)$/.exec(String(d));
+        if (m) form.append('input_image_' + i, new Blob([Uint8Array.from(atob(m[2]), c => c.charCodeAt(0))], { type: m[1] }));
+      });
+      const packed = new Response(form); // turns the form into a body with the right boundary
+      out = await env.AI.run(model, { multipart: { body: packed.body, contentType: packed.headers.get('content-type') } });
+    }
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/4006|daily free allocation|neurons|exceeded/i.test(msg)) return json(429, { error: "Today's free image allowance is used up. It resets at midnight UTC." }, cors);
+    if (/nsfw|safety|flagged|moderat/i.test(msg)) return json(422, { error: 'The image model refused this prompt (safety filter). Try wording it differently.' }, cors);
+    return json(502, { error: 'The image model failed: ' + msg.slice(0, 300) }, cors);
+  }
+  const b64 = out?.image;
+  if (!b64) return json(502, { error: 'The image model returned no picture.' }, cors);
+  const mime = b64.startsWith('/9j/') ? 'image/jpeg' : b64.startsWith('iVBOR') ? 'image/png' : b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg';
+  return json(200, { image: `data:${mime};base64,${b64}` }, cors);
 }
