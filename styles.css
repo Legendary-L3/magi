@@ -34,7 +34,8 @@ a { color: var(--accent); }
 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: .28em; }
 .brand img { width: 28px; height: 28px; border-radius: 7px; }
-.topstatus { font-size: 13px; color: var(--muted); }
+.topstatus { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 10px; }
+.topstatus .newtop { padding: 6px 12px; font-size: 14px; }
 .topstatus .live { color: var(--good); }
 
 .tabbar {

@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.30';
+const APP_VERSION = '1.31';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1593,7 +1593,6 @@ function buildHTML(rec) {
   const actions = [];
   if (!running) {
     if (!finished && currentDoc(rec)) actions.push(`<button class="btn" data-act="finishBuild">Write final version now</button>`);
-    actions.push(`<button class="btn" data-act="newDebate">New</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Build again</button>`);
   }
@@ -2387,7 +2386,6 @@ function validateHTML(rec) {
   if (!running) {
     if (s?.status === 'done') actions.push(`<button class="btn primary" data-act="fixIt">🛠 ${rec.presence ? 'Improve it' : 'Fix it'}</button>`);
     else if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write report now</button>`);
-    actions.push(`<button class="btn" data-act="newDebate">New</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Check again</button>`);
@@ -2505,7 +2503,10 @@ function patch(rec, turn) {
 
 function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
-  $('#topstatus').innerHTML = S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating' }[S.run.rec.kind] || 'debating'}</span>` : '';
+  // The New button lives top right, on every screen except the empty start screen.
+  const onSetup = S.tab === 'debate' && !S.current;
+  $('#topstatus').innerHTML = (S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating' }[S.run.rec.kind] || 'debating'}</span>` : '') +
+    (onSetup ? '' : '<button class="btn sm newtop" data-act="newDebate">＋ New</button>');
   const main = $('#main');
   if (S.tab === 'settings') main.innerHTML = settingsHTML();
   else if (S.tab === 'history') main.innerHTML = historyHTML();
@@ -2657,7 +2658,6 @@ function debateHTML(rec) {
       actions.push(`<button class="btn primary" data-act="buildOpen">🛠 Build</button>`);
       actions.push(`<button class="btn" data-act="followUp">↪ Follow-up</button>`);
     }
-    actions.push(`<button class="btn" data-act="newDebate">New debate</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
@@ -3054,7 +3054,7 @@ document.addEventListener('click', async e => {
   if (act === 'stop') return stopDebate();
   if (act === 'goSettings') return switchTab('settings');
   if (act === 'viewRun') { S.current = S.run.rec; return render(); }
-  if (act === 'newDebate') { S.current = null; S.followDraft = null; S.buildDraft = null; S.checklist = false; S.open.clear(); render(); return window.scrollTo(0, 0); }
+  if (act === 'newDebate') { S.tab = 'debate'; S.current = null; S.followDraft = null; S.buildDraft = null; S.checklist = false; S.open.clear(); render(); return window.scrollTo(0, 0); }
   if (act === 'followUp') { S.buildDraft = null; S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
   if (act === 'toggleAll') {
     if (S.open.size) S.open.clear();
