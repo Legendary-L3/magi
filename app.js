@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.28';
+const APP_VERSION = '1.29';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -284,7 +284,13 @@ async function getJSON(url, key, google = false) {
     let j = null; try { j = await r.json(); } catch {}
     throw apiError(r.status, j, `${r.status} ${r.statusText}`);
   }
-  return r.json();
+  // Safari's own error for a reply that isn't JSON ("The string did not match the expected pattern") says nothing useful.
+  const text = await r.text();
+  try { return JSON.parse(text); }
+  catch {
+    const e = new Error(`The reply wasn't a model list. It started with: "${text.replace(/\s+/g, ' ').trim().slice(0, 120)}"`);
+    e.status = r.status; e.kind = 'notjson'; throw e;
+  }
 }
 
 async function fetchProviderModels(p) {
@@ -308,6 +314,7 @@ async function fetchProviderModels(p) {
     try { j = await getJSON(P.catalog, key); }
     catch (e) {
       if (e.status === 401 || e.status === 403) throw e; // bad token, or the relay doesn't allow this app
+      if (e.kind === 'notjson') { console.warn('GitHub model list:', e.message); return GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name)); }
       if (e.status === 404 || classify(e).type === 'network') {
         // The relay is reachable for chat but the list failed: use GitHub's main chat models.
         if (e.status === 404) return GITHUB_FALLBACK.map(([id, name]) => mkModel(p, id, name));
