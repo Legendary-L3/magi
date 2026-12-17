@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.26';
+const APP_VERSION = '1.27';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1545,6 +1545,7 @@ function buildHTML(rec) {
     <div class="q">${esc(rec.question)}</div>
     <div class="chips">${(rec.order || rec.seats.map(s => s.idx)).map(i => rec.seats.find(s => s.idx === i)).filter(Boolean).map((s, k) => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${k + 1}. ${esc(s.label)}: ${esc(s.name)}${rec.devil && s.idx === rec.devilIdx ? ' (red team)' : ''}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Editor: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   const s = rec.summary, doc = finalDocOf(rec);
   const finished = s?.status === 'done' && rec.finalDoc;
@@ -1583,7 +1584,7 @@ function buildHTML(rec) {
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Build again</button>`);
   }
-  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the team got there</div>`;
   for (const r of rec.feed) {
     h += `<div class="round-h">${r.kind === 'review' ? 'Review' : 'Lap ' + r.n} · ${esc(r.title)}</div>`;
@@ -2337,6 +2338,7 @@ function validateHTML(rec) {
     ${rec.purpose ? `<div class="small muted" style="margin-top:4px">${esc(rec.purpose)}</div>` : ''}
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${s.idx === rec.devilIdx ? (rec.presence ? ' (critic)' : ' (red team)') : ''}${rec.evidence?.render?.screenshot && canSee(s) ? ' 👁' : ''}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   const crowd = crowding(rec);
   if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less.</div>`;
@@ -2356,7 +2358,7 @@ function validateHTML(rec) {
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Check again</button>`);
   }
-  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
     h += `<div class="card" id="buildCard"><div class="small muted" style="margin-bottom:6px">The team rewrites it using the report${rec.evidence?.repo?.files?.length ? ` and the current files in ${esc(rec.repo)}` : rec.presence ? '' : ' and the page source'}. When it's done, use 📤 Send to GitHub to get the fixes as a pull request.</div>
       <textarea id="buildQ"></textarea>
@@ -2598,6 +2600,7 @@ function debateHTML(rec) {
     <div class="q">${esc(rec.question)}</div>
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   const crowd = crowding(rec);
   if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less, so treat this verdict with caution.</div>`;
@@ -2625,7 +2628,7 @@ function debateHTML(rec) {
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
     actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
   }
-  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
     h += `<div class="card" id="buildCard"><div class="small muted" style="margin-bottom:6px">Give the panel a final instruction. They'll write it together: each seat rewrites the document in turn, then everyone reviews it and the editor finalizes it.</div>
       <textarea id="buildQ" placeholder="e.g. Write a step-by-step deployment guide for this"></textarea>
