@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.24';
+const APP_VERSION = '1.25';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1607,7 +1607,7 @@ async function gh(path, { method = 'GET', body, token = S.settings.ghToken } = {
 }
 /** Plain-English reason for a GitHub error, naming the token permission that is probably missing. */
 function ghExplain(e, step) {
-  const perm = { repo: 'Administration: Read and write (and "All repositories" access)', files: 'Contents: Read and write', pr: 'Pull requests: Read and write', pages: 'Pages: Read and write', issues: 'Issues: Read and write' }[step];
+  const perm = { repo: 'Administration: Read and write (and "All repositories" access)', files: 'Contents: Read and write', pr: 'Pull requests: Read and write', pages: 'Pages: Read and write" and "Administration: Read and write', issues: 'Issues: Read and write' }[step];
   if (e.status === 401) return 'GitHub refused the token. It may be mistyped or expired: create a new one in Settings.';
   if (e.status === 403 || (e.status === 404 && step !== 'pages')) return `GitHub refused this step. Your token probably needs "${perm}"${step === 'repo' ? '' : ' for this repository'}. Edit the token on GitHub to add it.`;
   if (e.status === 422 && step === 'repo' && /exist/i.test(e.message)) return 'You already have a repository with that name. Pick another name, or choose it from the list.';
@@ -2097,7 +2097,7 @@ function settingsHTML() {
     <button class="btn block" data-act="addCustom">+ Add custom AI</button>
     <h2>Send builds to GitHub</h2>
     <div class="card prov"><div class="row"><h3 class="grow">GitHub token</h3><span class="status">${st.ghToken ? (st.ghLogin ? `<span class="ok">✓ ${esc(st.ghLogin)}</span>` : '<span class="muted">Saved; not checked yet</span>') : '<span class="muted">Not set up</span>'}</span></div>
-      <p class="small muted" style="margin:4px 0 8px">Lets MAGI put a finished build into a repository: files, a pull request, GitHub Pages. This is a separate token from GitHub Models. Create a fine-grained token, set <b>Repository access</b> to <b>Only select repositories</b> (pick the ones MAGI may use), and under <b>Repository permissions</b> set <b>Contents</b> and <b>Pull requests</b> to <b>Read and write</b>. Optional: <b>Pages</b> (publish sites) and <b>Issues</b> (checklist) as Read and write. To let MAGI create new repositories it needs <b>All repositories</b> access and <b>Administration: Read and write</b>; skipping that is safer.</p>
+      <p class="small muted" style="margin:4px 0 8px">Lets MAGI put a finished build into a repository: files, a pull request, GitHub Pages. This is a separate token from GitHub Models. Create a fine-grained token, set <b>Repository access</b> to <b>Only select repositories</b> (pick the ones MAGI may use), and under <b>Repository permissions</b> set <b>Contents</b> and <b>Pull requests</b> to <b>Read and write</b>. Optional, as Read and write: <b>Issues</b> (checklist), and <b>Pages</b> plus <b>Administration</b> to switch on GitHub Pages for you (or switch Pages on once yourself in the repository's Settings → Pages). To let MAGI create new repositories it needs <b>All repositories</b> access and <b>Administration: Read and write</b>; skipping that is safer.</p>
       <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste GitHub token (github_pat_…)" data-ghtoken="1" value="${esc(st.ghToken || '')}" style="flex:1;min-width:0"></div>
       <div class="row" style="margin-top:8px"><a class="btn sm" href="${GH_TOKEN_URL}" target="_blank" rel="noopener">Create token ↗</a>
       ${st.ghToken ? '<button class="btn sm" data-act="ghTest">Test</button><button class="btn sm danger" data-act="ghRemove">Remove</button>' : ''}</div></div>
