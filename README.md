@@ -4,6 +4,8 @@
 
 Type a question or scenario. Four free AI models from different companies argue over several rounds, then a moderator model writes a summary: where they agree, where they disagree, the strongest arguments, who changed their mind, and how confident the result is.
 
+Three modes: **◎ Debate** a question, **🛠 Build** a document or code together, and **🔎 Validate** a live web page or social profile.
+
 **Open the app:** https://legendary-l3.github.io/magi/
 
 ## How a debate works
@@ -32,6 +34,19 @@ Getting it out: **Copy**, a Copy button on every code block, **Share / PDF** (Ma
 
 **📤 Send to GitHub:** puts the build's files and guide straight into one of your repositories, as a pull request to review (default) or straight onto `main`, or into a new repository. It can also turn on GitHub Pages and add a checklist issue. It needs a separate fine-grained token (Settings → Send builds to GitHub): give it access to selected repositories only, with **Contents** and **Pull requests** set to Read and write, plus **Issues** for the checklist and **Pages** + **Administration** to switch on GitHub Pages. Creating new repositories also needs All repositories access and **Administration**. MAGI talks to GitHub's API directly from your phone; the token never leaves it.
 
+## Validate
+Give MAGI a web address (or tap **🔎 Validate** on a build you sent to GitHub) and the panel judges it.
+
+1. **Evidence first.** Your relay reads the page and takes an iPhone screenshot. MAGI then runs its own checks: HTTPS and security headers, scripts loaded from other sites, insecure forms and mixed content, leaked API keys in the page, placeholder text and dead links, share previews, mobile setup and speed.
+2. **Your own site** (tick *This is my site*): MAGI also checks for files that should never be public (`.git`, `.env`, `.DS_Store`). For a build you sent to GitHub, it scans the repository's files for leaked keys too.
+3. **The panel reviews it.** Models that can see images get the screenshot. One seat plays **red team**: how could someone abuse the page or change it without your permission, and how do you stop that? The red team only looks; nothing is attacked and no passwords are tried. Later rounds challenge each other's findings.
+4. **The report:** an overall score out of 100, a score per category, security findings by severity, the top 5 fixes, and a confidence level.
+5. **🛠 Fix it** starts a Build with the report and the current files. Send the result to GitHub as a pull request.
+
+**Social profiles** (Instagram, X, TikTok, LinkedIn, YouTube, Linktree and more) get a review of looks, uniqueness, bio and impersonation risk instead, with no security checks. Many of them show visitors a login screen, so MAGI judges what the public sees: the screenshot and the share preview.
+
+Validate needs the relay (see [relay/README.md](relay/README.md)). Screenshots use Cloudflare's free Browser Run (step 5 of the guide), with about 100 checks a day included.
+
 ## Free models only
 MAGI uses only free tiers. Add your own free API keys in **Settings**; two or more gives the best mix:
 
@@ -57,7 +72,7 @@ Note: a few services block apps that run in a browser. If **Test** says it could
 - If only one model is left, MAGI skips to the summary. The summary mentions any roster changes.
 
 ## Privacy
-Everything (keys, settings, debates) is stored **only on your device**, in the browser storage of the installed app. There is no server. Your questions are sent directly to the AI providers you add keys for. Free tiers may use prompts to improve their models, so avoid putting sensitive information in your questions.
+Everything (keys, settings, debates) is stored **only on your device**, in the browser storage of the installed app. There is no server, apart from your own relay (a free Cloudflare Worker that stores nothing), which is used only for GitHub Models and Validate. Your questions are sent directly to the AI providers you add keys for. Free tiers may use prompts to improve their models, so avoid putting sensitive information in your questions.
 
 Use **Settings → Export backup** to save your debates to the Files app.
 

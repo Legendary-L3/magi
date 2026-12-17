@@ -1,6 +1,13 @@
-# MAGI relay for GitHub Models (free, about 5 minutes)
+# MAGI relay (free, about 5 minutes)
 
-GitHub Models won't answer requests that come straight from a web app like MAGI. This tiny relay runs on Cloudflare's free plan and passes MAGI's requests on to GitHub. It stores nothing, and only MAGI can use it.
+A tiny Cloudflare Worker that does two jobs MAGI can't do from inside a browser:
+
+- **GitHub Models:** GitHub won't answer requests that come straight from a web app, so the relay passes them on.
+- **Validate:** browsers don't let one website read another, so the relay reads the page you want checked (and its security settings) and takes an iPhone screenshot of it.
+
+It runs on Cloudflare's free plan, stores nothing, and only MAGI can use it.
+
+> **Already have a relay?** Do step 2 again with the new code (Edit code → select all → paste → Deploy), then step 5 for screenshots. Your address stays the same.
 
 You can do all of this on your iPhone in Safari.
 
@@ -17,7 +24,7 @@ You can do all of this on your iPhone in Safari.
 5. Copy your Worker's address. It looks like `https://magi-relay.YOUR-NAME.workers.dev`.
    Opening it should show: *MAGI relay is running.*
 
-## 3. Get a GitHub token
+## 3. Get a GitHub token (only for GitHub Models)
 1. Go to **https://github.com/settings/personal-access-tokens/new**.
 2. Give it any name, and pick an expiry date.
 3. Under **Permissions** → **Account permissions**, set **Models** to **Read-only**.
@@ -29,6 +36,27 @@ In MAGI → **Settings** → **GitHub Models**:
 - paste the **relay address** into the second box
 
 The status should turn to **✓ … free models**. Tap **Test** to try a real model.
+
+## 5. Screenshots for Validate (optional, free)
+Validate works without this, but then the panel judges the look from the page code only. With it, models that can see images get an iPhone screenshot.
+
+1. **Create a Cloudflare API token:** in the dashboard tap your profile icon → **Profile** → **API Tokens** → **Create Token** → **Create Custom Token** (Get started).
+   - Name: `magi-screenshots`
+   - Permissions: **Account** · **Browser Run** · **Edit** (on older dashboards it may say *Browser Rendering*)
+   - Tap **Continue to summary** → **Create Token**, and copy the token.
+2. **Find your Account ID:** go to **Workers & Pages**; the **Account ID** is shown on the right side of that page (or in the address bar: `dash.cloudflare.com/`**this-long-code**`/…`).
+3. **Give both to the Worker:** open your `magi-relay` Worker → **Settings** → **Variables and Secrets** → **Add**:
+   - Type **Text**, name `CF_ACCOUNT_ID`, value: your Account ID
+   - Type **Secret**, name `CF_API_TOKEN`, value: the token
+   - Tap **Deploy**.
+4. In MAGI → **Settings** → **Validate**, tap **Check relay**. It should say **✓ Page checks ✓ Screenshots**.
+
+The free plan includes 10 minutes of browser time a day. One screenshot takes a few seconds, so that's roughly 100 checks a day. When it runs out, Validate still runs, without the screenshot, until midnight UTC.
+
+## What Validate checks (and what it doesn't)
+- It reads the page like a visitor would: headers, links, scripts, forms, text, and the screenshot.
+- When you tick **This is my site**, it also checks a few addresses that should never be public (`/.git/`, `/.env`, `/.DS_Store`) plus `robots.txt`, `sitemap.xml` and `security.txt`.
+- It never logs in, never tries passwords, never sends attack data and never floods a site. Only public web addresses are allowed (no internal or IP addresses).
 
 ## Notes
 - **Free limits:** Cloudflare's free plan allows 100,000 requests a day, far more than MAGI uses. GitHub's own free limits are smaller: roughly 50–150 requests a day per model, and stricter for the biggest models. MAGI rests a model for the day when it hits its limit.

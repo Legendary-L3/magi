@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.25';
+const APP_VERSION = '1.26';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -195,6 +195,10 @@ const S = {
   checklist: false,  // show the final build as tick boxes
   open: new Set(),   // ids of cards the user expanded
   noThink: new Set(), // models that rejected the 'think less' setting
+  noVision: new Set(), // models that rejected a screenshot
+  vOwner: false,     // Validate: "this is my site"
+  vUrl: '',          // Validate: address being typed
+  vPick: null,       // Validate: one of your builds picked as the target { url, repo, buildId, buildQ }
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -296,7 +300,7 @@ async function fetchProviderModels(p) {
       const free = Number(pr.prompt) === 0 && Number(pr.completion) === 0 && Number(pr.request || 0) === 0;
       const out = m.architecture?.output_modalities || ['text'];
       return free && out.includes('text') && !/^openrouter\//.test(m.id) && (m.context_length || 0) >= 8000;
-    }).map(m => mkModel(p, m.id, m.name));
+    }).map(m => ({ ...mkModel(p, m.id, m.name), vision: (m.architecture?.input_modalities || []).includes('image') }));
   }
   if (p === 'github') {
     if (!relayURL()) { const e = new Error('Add your relay address first (see the setup guide)'); e.status = 0; throw e; }
@@ -316,6 +320,7 @@ async function fetchProviderModels(p) {
       return out.includes('text') && !/embed/i.test(m.id) && !(m.tags || []).includes('embeddings');
     }).map(m => {
       const mm = mkModel(p, m.id, m.name);
+      mm.vision = (m.supported_input_modalities || []).includes('image');
       if (m.rate_limit_tier === 'custom') mm.score -= 25; // very low daily limits
       return mm;
     });
@@ -474,8 +479,14 @@ function paced(p) {
 async function googleStream(target, messages, onDelta, signal, bump, key, opts = {}) {
   const P = PROVIDERS.google;
   const sys = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+  // Text, or (for Validate) text plus a screenshot: OpenAI-style image parts become Gemini inline data.
+  const parts = c => !Array.isArray(c) ? [{ text: c }] : c.map(x => {
+    if (x.type !== 'image_url') return { text: x.text || '' };
+    const m = String(x.image_url?.url || '').match(/^data:([^;]+);base64,(.*)$/);
+    return m ? { inline_data: { mime_type: m[1], data: m[2] } } : { text: '' };
+  });
   let contents = messages.filter(m => m.role !== 'system')
-    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: parts(m.content) }));
   const body = { contents, generationConfig: { temperature: opts.temperature ?? 0.7 } };
   if (opts.lowThinking && !S.noThink.has(ref(target))) {
     if (/gemini-2\.5/.test(target.id)) body.generationConfig.thinkingConfig = { thinkingBudget: /pro/.test(target.id) ? 128 : 0 };
@@ -519,9 +530,17 @@ async function googleStream(target, messages, onDelta, signal, bump, key, opts =
   return full;
 }
 
+const hasImage = msgs => msgs.some(m => Array.isArray(m.content) && m.content.some(x => x.type === 'image_url'));
+const withoutImages = msgs => msgs.map(m => Array.isArray(m.content) ? { ...m, content: m.content.filter(x => x.type !== 'image_url').map(x => x.text).join('\n\n') } : m);
 async function chat(target, messages, onDelta, runSignal, opts = {}) {
+  if (hasImage(messages) && S.noVision.has(ref(target))) messages = withoutImages(messages);
   try { return await chatOnce(target, messages, onDelta, runSignal, opts); }
   catch (e) {
+    // A model that turns out not to accept pictures gets the same request without the screenshot.
+    if (hasImage(messages) && [400, 413, 415, 422].includes(e.status) && /image|vision|multimodal|modalit|content|media|input/i.test(e.message)) {
+      S.noVision.add(ref(target));
+      return chat(target, withoutImages(messages), onDelta, runSignal, opts);
+    }
     if (opts.lowThinking && !S.noThink.has(ref(target)) && e.status === 400 && /think|reason|effort|budget|level|unsupported|not supported|unknown|unrecognized|invalid/i.test(e.message)) {
       S.noThink.add(ref(target)); // remember: this model doesn't accept the setting
       return chatOnce(target, messages, onDelta, runSignal, { ...opts, lowThinking: false });
@@ -692,6 +711,7 @@ function followCtx(rec) {
   return `This is a FOLLOW-UP question to an earlier debate among this panel. Build on it rather than starting over.\n\n${rec.context}\n\n---\n\nNow the panel debates the follow-up below.\n\n`;
 }
 function buildContext(parent) {
+  if (parent.kind === 'validate') return validateContext(parent);
   const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
   let c = '';
   if (parent.context) c += cut(parent.context, 1500) + '\n\n';
@@ -1123,7 +1143,7 @@ async function summarizeNow(rec) {
       const m = moderatorRank(new Set(rec.seats.map(x => x.ref)), new Set(rec.seats.filter(x => x.status === 'active').map(x => x.maker)), new Set(rec.failedRefs))[0];
       if (m) rec.moderator = { ...seatFromModel(m, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR };
     }
-    await runSummary(rec);
+    await (rec.kind === 'validate' ? runReport(rec) : runSummary(rec));
   } finally {
     rec.status = S.run?.stopped ? 'stopped' : 'done';
     S.run = null; wakeLock(false); document.title = 'MAGI';
@@ -1219,7 +1239,7 @@ function buildSys(rec, seat) {
   ].filter(Boolean).join('\n');
 }
 function buildIntro(rec, compact) {
-  const ctx = rec.context && !compact ? `Background: this builds on an earlier MAGI debate.\n\n${rec.context}\n\n---\n\n` : '';
+  const ctx = rec.context && !compact ? `Background: this builds on an earlier MAGI ${rec.fromValidate ? 'review of a live page' : 'debate'}.\n\n${rec.context}\n\n---\n\n` : '';
   return ctx + `TASK:\n"""\n${rec.question}\n"""\n\n`;
 }
 function buildMessages(rec, seat, compact) {
@@ -1289,6 +1309,7 @@ async function startBuild(parent) {
     devil: S.settings.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: false,
     seats, moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Editor', color: MOD_COLOR } : null,
     notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', version: 0, checks: {},
+    fromValidate: parent?.kind === 'validate', targetRepo: parent?.repo || parent?.targetRepo || null,
   };
   rec.order = buildOrder(rec, parent);
   rec.devilIdx = rec.devil ? rec.order[Math.min(1, rec.order.length - 1)] : null;
@@ -1520,7 +1541,7 @@ function buildHTML(rec) {
   const running = S.run && S.run.rec === rec;
   const laps = Math.max(1, rec.rounds - 1);
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🛠 build · ${laps} rewrite lap${laps > 1 ? 's' : ''} + review${rec.devil ? ' · red team' : ''}</div>
-    ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ Built from: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
+    ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ ${rec.fromValidate ? 'Fixing' : 'Built from'}: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q">${esc(rec.question)}</div>
     <div class="chips">${(rec.order || rec.seats.map(s => s.idx)).map(i => rec.seats.find(s => s.idx === i)).filter(Boolean).map((s, k) => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${k + 1}. ${esc(s.label)}: ${esc(s.name)}${rec.devil && s.idx === rec.devilIdx ? ' (red team)' : ''}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Editor: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
@@ -1540,6 +1561,7 @@ function buildHTML(rec) {
         ${files.length ? `<button class="btn sm" data-act="bZip">⬇ Files (${files.length})</button>` : ''}
         <button class="btn sm" data-act="bPrompt">🤖 Build prompt</button>
         <button class="btn sm" data-act="bGitHub">📤 Send to GitHub</button>
+        ${(rec.sent || []).some(x => x.site) ? '<button class="btn sm" data-act="bValidate">🔎 Validate</button>' : ''}
       </div>
       ${(rec.sent || []).length ? `<div class="small muted" style="margin:4px 0">Sent to GitHub: ${rec.sent.map(x => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.repo)}${x.pr ? ' #' + x.pr : ''}</a>${x.site ? ` (<a href="${esc(x.site)}" target="_blank" rel="noopener">site</a>)` : ''}`).join(' · ')}</div>` : ''}
       <div class="body doc${S.checklist ? ' checklist' : ''}">${md(doc)}</div></section>`;
@@ -1749,7 +1771,7 @@ function ghSendModal(rec) {
   };
   ghRepos().then(list => {
     if (!$('#ghRepo')) return;
-    const last = rec.sent?.[rec.sent.length - 1]?.repo;
+    const last = rec.sent?.[rec.sent.length - 1]?.repo || rec.targetRepo;
     sel.innerHTML = list.map(r => `<option value="${esc(r.full)}"${r.full === last ? ' selected' : ''}>${esc(r.full)}${r.priv ? ' (private)' : ''}</option>`).join('') + '<option value="__new">+ Create a new repository</option>';
     if (!list.length) sel.value = '__new';
     sync();
@@ -1783,6 +1805,586 @@ function ghSendModal(rec) {
     }
     busy = false;
   };
+}
+
+// ---------------------------------------------------------------- validate
+// Give MAGI a web address (or a build you sent to GitHub). Your relay reads the page and takes an iPhone
+// screenshot, MAGI runs its own checks, then the panel reviews it (one seat plays red team) and the
+// moderator writes a report. Red team = look only: nothing is attacked, no passwords are tried.
+const PRESENCE = /(^|\.)(instagram\.com|x\.com|twitter\.com|tiktok\.com|facebook\.com|fb\.com|threads\.net|linkedin\.com|youtube\.com|youtu\.be|pinterest\.[a-z.]+|snapchat\.com|twitch\.tv|reddit\.com|bsky\.app|linktr\.ee|beacons\.ai|behance\.net|dribbble\.com|etsy\.com|medium\.com|substack\.com|soundcloud\.com|open\.spotify\.com)$/i;
+const SITE_CATS = ['First impression & design', 'Clarity & content', 'Mobile & speed', 'Trust, sharing & search', 'Security'];
+const PRESENCE_CATS = ['Visual appeal', 'Uniqueness & memorability', 'Brand consistency', 'Bio & clarity', 'Engagement potential'];
+function normURL(raw) {
+  let u = String(raw || '').trim();
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  try { const x = new URL(u); return x.hostname.includes('.') ? x.href : ''; } catch { return ''; }
+}
+const isPresence = u => { try { return PRESENCE.test(new URL(u).hostname); } catch { return false; } };
+/** Can this model look at a picture? (The catalog says so for OpenRouter and GitHub; otherwise go by name.) */
+function canSee(target) {
+  if (S.noVision.has(target.ref)) return false;
+  const m = findModel(target.ref);
+  if (typeof m?.vision === 'boolean' && m.vision) return true;
+  const id = String(target.id).toLowerCase();
+  if (target.provider === 'google') return /gemini|gemma-3-(4|12|27)b/.test(id);
+  if (typeof m?.vision === 'boolean' && target.provider === 'openrouter') return false;
+  return /llama-4|vision|-vl\b|-vl-|gpt-4o|gpt-4\.1|gpt-5|pixtral|gemma-3|mistral-(small|medium)-3|grok-(2-)?vision/.test(id);
+}
+
+async function relayCall(path, body, signal) {
+  const base = relayURL();
+  if (!base) { const e = new Error('No relay address saved'); e.status = 0; throw e; }
+  const res = await fetch(base + path, body
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }
+    : { signal });
+  let j = null; try { j = await res.json(); } catch {}
+  if (!res.ok) {
+    const e = new Error(j?.error?.message || (typeof j?.error === 'string' ? j.error : '') || `${res.status} ${res.statusText}`);
+    e.status = res.status; throw e;
+  }
+  return j;
+}
+function relayExplain(e, what) {
+  if (e.name === 'AbortError') return 'stopped';
+  if (e.status === 404) return 'your relay is an older version. Update it: paste the new worker.js (Settings → Validate → guide).';
+  if (e.status === 501) return 'screenshots are not set up on your relay yet (guide, step 5).';
+  if (e.status === 403 && /only works for the MAGI/i.test(e.message)) return 'your relay refused MAGI (check ALLOWED_ORIGINS in worker.js).';
+  if (e instanceof TypeError) return "couldn't reach your relay. Check its address in Settings.";
+  return e.message || String(e);
+}
+async function relayCheck() {
+  if (!relayURL()) return toast('Paste your relay address first');
+  toast('Checking relay…');
+  try {
+    const j = await relayCall('/status');
+    S.settings.relayInfo = { at: Date.now(), version: j.version, render: !!j.render };
+    toast(j.render ? 'Relay ready: page checks ✓ screenshots ✓' : 'Relay ready for page checks ✓. Screenshots are not set up yet (guide step 5).', 5000);
+  } catch (e) {
+    S.settings.relayInfo = { at: Date.now(), version: e.status === 404 ? 1 : 0, error: relayExplain(e) };
+    toast('Relay: ' + relayExplain(e), 7000);
+  }
+  saveSettings(); render();
+}
+function relayStatusHTML() {
+  const r = S.settings.relayInfo;
+  if (!relayURL()) return '<span class="muted">Not set up</span>';
+  if (!r) return '<span class="muted">Not checked yet</span>';
+  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'}`;
+  if (r.version === 1) return '<span class="err">Needs updating</span>';
+  return `<span class="err">✗ ${esc(r.error || 'Not reachable')}</span>`;
+}
+
+// ---- secrets that should never be in a public page or repository
+const SECRETS = [
+  [/AKIA[0-9A-Z]{16}/g, 'Amazon (AWS) access key', 'bad'],
+  [/AIza[0-9A-Za-z_-]{35}/g, 'Google API key', 'warn'], // Firebase/Maps web keys are meant to be public, but must be restricted
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})/g, 'GitHub token', 'bad'],
+  [/\bsk-(?:proj-|ant-[a-z0-9]+-)?[A-Za-z0-9_-]{24,}/g, 'AI service secret key (OpenAI / Anthropic style)', 'bad'],
+  [/\bsk-or-v1-[a-f0-9]{40,}/g, 'OpenRouter API key', 'bad'],
+  [/\bgsk_[A-Za-z0-9]{40,}/g, 'Groq API key', 'bad'],
+  [/\b[rs]k_live_[0-9A-Za-z]{20,}/g, 'Stripe secret key', 'bad'],
+  [/\bxox[abprs]-[0-9A-Za-z-]{10,}/g, 'Slack token', 'bad'],
+  [/-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/g, 'Private key', 'bad'],
+];
+function findSecrets(text, where) {
+  const out = [];
+  for (const [re, what, level] of SECRETS) {
+    for (const m of String(text || '').match(re) || []) {
+      if (!out.some(x => x.sample === m.slice(0, 8) + '…')) out.push({ what, where, level, sample: m.slice(0, 8) + '…' });
+    }
+  }
+  return out;
+}
+
+/** What is on the page: meta tags, links, scripts, forms, text. */
+function pageFacts(html, url) {
+  const doc = new DOMParser().parseFromString(html || '', 'text/html');
+  let base = null; try { base = new URL(url); } catch {}
+  const abs = h => { try { return new URL(h, base || undefined).href; } catch { return h; } };
+  const meta = n => doc.querySelector(`meta[name="${n}" i], meta[property="${n}" i]`)?.getAttribute('content')?.trim() || '';
+  const https = base?.protocol === 'https:';
+  const links = [...doc.querySelectorAll('a')].map(a => ({
+    text: (a.textContent || a.getAttribute('aria-label') || a.querySelector('img')?.getAttribute('alt') || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+    href: (a.getAttribute('href') || '').trim(), blank: a.getAttribute('target') === '_blank', rel: a.getAttribute('rel') || '',
+  }));
+  const imgs = [...doc.querySelectorAll('img')];
+  const mixed = https ? [...doc.querySelectorAll('script[src^="http:" i], iframe[src^="http:" i], link[rel~="stylesheet" i][href^="http:" i], img[src^="http:" i], source[src^="http:" i], form[action^="http:" i]')]
+    .map(e => ({ tag: e.tagName.toLowerCase(), url: e.getAttribute('src') || e.getAttribute('href') || e.getAttribute('action') })) : [];
+  const f = {
+    title: (doc.title || '').trim(), desc: meta('description'), ogTitle: meta('og:title'), ogDesc: meta('og:description'), ogImage: meta('og:image'),
+    viewport: meta('viewport'), lang: doc.documentElement.getAttribute('lang') || '', referrerMeta: meta('referrer'),
+    icon: !!doc.querySelector('link[rel~="icon" i], link[rel="apple-touch-icon" i]'), canonical: doc.querySelector('link[rel="canonical" i]')?.getAttribute('href') || '',
+    cspMeta: doc.querySelector('meta[http-equiv="content-security-policy" i]')?.getAttribute('content') || '',
+    h1: [...doc.querySelectorAll('h1')].map(h => h.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 3),
+    links: links.slice(0, 60), nLinks: links.length,
+    scripts: [...doc.querySelectorAll('script[src]')].map(s => ({ src: abs(s.getAttribute('src')), sri: s.hasAttribute('integrity') })),
+    iframes: [...doc.querySelectorAll('iframe[src]')].map(s => abs(s.getAttribute('src'))).slice(0, 10),
+    forms: [...doc.querySelectorAll('form')].map(fm => ({ action: fm.getAttribute('action') || '', method: (fm.getAttribute('method') || 'get').toLowerCase(), password: !!fm.querySelector('input[type="password" i]'), fields: fm.querySelectorAll('input, textarea, select').length })),
+    nImg: imgs.length, noAlt: imgs.filter(i => !i.hasAttribute('alt')).length, mixed,
+  };
+  doc.querySelectorAll('script, style, noscript, svg, template').forEach(e => e.remove());
+  const text = (doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
+  f.text = text.slice(0, 8000); f.words = wc(text);
+  return f;
+}
+const hostOf = u => { try { return new URL(u).hostname.toLowerCase(); } catch { return ''; } };
+const siteOf = h => h.split('.').slice(-2).join('.');
+function hostingOf(ins) {
+  const h = ins.headers || {}, host = hostOf(ins.finalUrl);
+  if (/\.github\.io$/.test(host) || /github/i.test(h.server || '')) return 'GitHub Pages';
+  if (h['x-vercel-id'] || /vercel/i.test(h.server || '')) return 'Vercel';
+  if (/netlify/i.test(h.server || '') || h['x-nf-request-id']) return 'Netlify';
+  if (/\.pages\.dev$/.test(host)) return 'Cloudflare Pages';
+  if (h['cf-ray']) return 'behind Cloudflare';
+  if (/wix/i.test(h['x-wix-request-id'] ? 'wix' : h.server || '')) return 'Wix';
+  if (/squarespace/i.test(h.server || '')) return 'Squarespace';
+  if (h['x-shopid'] || /shopify/i.test(h['powered-by'] || '')) return 'Shopify';
+  return h.server ? `server says "${h.server.slice(0, 40)}"` : 'unknown';
+}
+
+/** MAGI's own checks. Each: { group, level: bad | warn | info | ok, label, detail }. */
+function analyze(rec, ins, shot, f, repo, secrets) {
+  const c = [], add = (group, level, label, detail = '') => c.push({ group, level, label, detail });
+  const SEC = 'Security', SHARE = 'Sharing & search', SPEED = 'Speed & mobile';
+  const H = k => (ins.headers || {})[k] || '';
+  const url = ins.finalUrl || rec.url, host = hostOf(url), https = /^https:/i.test(url);
+  if (ins.error) add(SPEED, 'bad', 'MAGI could not read the page', ins.error);
+  if (ins.status >= 400) add(SPEED, 'bad', `The page answers with an error (code ${ins.status})`);
+  else if (ins.status) add(SPEED, 'ok', `The page loads (code ${ins.status})`);
+  if ((ins.chain || []).length > 2) add(SPEED, 'warn', `${ins.chain.length - 1} redirects before the page loads`, ins.chain.map(x => `${x.status} ${x.url}`).join(' → '));
+  if (shot?.screenshot) add(SPEED, 'ok', 'iPhone screenshot taken');
+  else add(SPEED, 'info', 'No screenshot', shot?.error || 'Screenshots are not set up on your relay.');
+  if (rec.presence) {
+    const wall = /\/(accounts\/)?login|\/i\/flow\/login|signin|\/auth\b/i.test(url) || (/log ?in|sign ?in/i.test(f.title + ' ' + f.text.slice(0, 400)) && f.words < 120);
+    if (wall) add(SHARE, 'info', 'The site showed a login screen to MAGI', 'Profiles behind a login can only be judged from their public preview (title, description, image).');
+    add(SHARE, f.ogImage ? 'ok' : 'warn', f.ogImage ? 'Has a preview image for shares' : 'No preview image when the link is shared');
+    if (f.ogTitle || f.title) add(SHARE, 'info', `Preview title: "${(f.ogTitle || f.title).slice(0, 90)}"`);
+    if (f.ogDesc || f.desc) add(SHARE, 'info', `Preview text: "${(f.ogDesc || f.desc).slice(0, 160)}"`);
+    return c;
+  }
+  // ---- security (look only)
+  add(SEC, https ? 'ok' : 'bad', https ? 'Uses HTTPS' : 'Not using HTTPS', https ? '' : 'Anyone on the same Wi-Fi can read or change the page on its way to the visitor.');
+  if (ins.httpRedirect === true) add(SEC, 'ok', 'http:// sends visitors to https://');
+  else if (ins.httpRedirect === false) add(SEC, 'warn', 'http:// does not redirect to https://', 'Visitors who type the address without https:// get an unprotected page.');
+  add(SEC, H('strict-transport-security') ? 'ok' : 'warn', H('strict-transport-security') ? 'Browsers are told to always use HTTPS (HSTS)' : 'No HSTS header', H('strict-transport-security') ? '' : 'Browsers are not told to always use HTTPS for this site.');
+  const csp = H('content-security-policy') || f.cspMeta;
+  add(SEC, csp ? 'ok' : 'warn', csp ? 'Has a Content-Security-Policy' : 'No Content-Security-Policy', csp ? csp.slice(0, 200) : 'A CSP limits which scripts may run, so injected or hijacked scripts can do less damage. On GitHub Pages it can be added as a <meta http-equiv="Content-Security-Policy"> tag.');
+  const framing = H('x-frame-options') || /frame-ancestors/i.test(H('content-security-policy'));
+  add(SEC, framing ? 'ok' : 'info', framing ? 'Other sites cannot show it inside a frame' : 'Other sites can show this page inside a frame', framing ? '' : 'Matters if the page has buttons or forms someone could trick visitors into tapping (clickjacking). Needs an X-Frame-Options or frame-ancestors header, which GitHub Pages cannot set.');
+  if (!H('x-content-type-options')) add(SEC, 'info', 'No X-Content-Type-Options: nosniff header');
+  const leak = [H('server'), H('x-powered-by')].filter(x => /\d/.test(x));
+  if (leak.length) add(SEC, 'info', 'The server reveals its software version', leak.join(', '));
+  const ck = H('set-cookie');
+  if (ck && !/secure/i.test(ck)) add(SEC, 'warn', 'A cookie is set without the Secure flag', ck.slice(0, 160));
+  if (ck && !/httponly/i.test(ck)) add(SEC, 'info', 'A cookie can be read by page scripts (no HttpOnly)');
+  const TAG = { img: 'an image', source: 'a video or sound file', script: 'a script', iframe: 'a frame', link: 'a stylesheet', form: 'a form' };
+  for (const m of f.mixed) add(SEC, m.tag === 'img' || m.tag === 'source' ? 'warn' : 'bad', `Loads ${TAG[m.tag] || m.tag} over plain http://`, `${m.url}: on an https page, browsers block or flag this. Use an https:// address.`);
+  for (const fm of f.forms) {
+    if (/^http:/i.test(fm.action)) add(SEC, 'bad', 'A form sends its data over plain http://', fm.action);
+    if (fm.password) add(SEC, 'info', 'The page has a login form', 'Logins should be protected against password guessing (rate limits, 2-step verification). MAGI does not test this.');
+  }
+  const third = f.scripts.filter(s => hostOf(s.src) && siteOf(hostOf(s.src)) !== siteOf(host));
+  const noSri = third.filter(s => !s.sri);
+  if (noSri.length) add(SEC, 'warn', noSri.length > 1 ? `${noSri.length} scripts from other sites run with full control of the page` : 'A script from another site runs with full control of the page', [...new Set(noSri.map(s => hostOf(s.src)))].join(', ') + '. If one of those sites is hacked, so is this page. Pin each with integrity="…" (SRI) or host the file yourself.');
+  else if (third.length) add(SEC, 'ok', 'Scripts from other sites are pinned with integrity checks');
+  const openers = f.links.filter(l => l.blank && !/noopener|noreferrer/i.test(l.rel));
+  if (openers.length) add(SEC, 'info', `${openers.length} link${openers.length > 1 ? 's open' : ' opens'} a new tab without rel="noopener"`, 'Modern browsers protect against this by default; adding rel="noopener" is still tidy.');
+  for (const s of secrets) add(SEC, s.level, `${s.what} visible in ${s.where}`, s.level === 'bad'
+    ? `Starts with ${s.sample}. Anyone can copy it. Revoke it now and create a new one, then keep it out of public files.`
+    : `Starts with ${s.sample}. Google web keys (Firebase, Maps) are meant to be public, but only if restricted to your site in Google Cloud → Credentials. Otherwise anyone can run up usage on it.`);
+  if (rec.owner) {
+    const p = path => (ins.probes || []).filter(x => x.path.endsWith(path));
+    const exposed = (ins.probes || []).filter(x => x.exposed);
+    const what = { '.git/HEAD': 'Your .git folder is public', '.git/config': 'Your .git folder is public', '.env': 'Your .env file is public', '.DS_Store': 'A .DS_Store file is public' };
+    const seen = new Set();
+    for (const x of exposed) {
+      const k = Object.keys(what).find(k => x.path.endsWith(k));
+      if (seen.has(what[k])) continue; seen.add(what[k]);
+      add(SEC, k === '.DS_Store' ? 'warn' : 'bad', what[k], `${x.path}: ${k === '.env' ? 'it usually holds passwords and keys. Delete it from the site and change every secret in it.' : k === '.DS_Store' ? 'it lists the names of files in that folder.' : 'anyone can download your whole source code and its history, including anything ever committed.'}`);
+    }
+    if (!exposed.length && (ins.probes || []).length) add(SEC, 'ok', 'No exposed .git, .env or .DS_Store files');
+    if (!p('security.txt').some(x => x.found)) add(SEC, 'info', 'No security.txt', 'Optional: a /.well-known/security.txt file tells people how to report a problem to you.');
+    if (!p('robots.txt').some(x => x.found)) add(SHARE, 'info', 'No robots.txt');
+    if (!p('sitemap.xml').some(x => x.found)) add(SHARE, 'info', 'No sitemap.xml');
+  } else add(SEC, 'info', 'Exposed-file checks skipped', 'MAGI only looks for exposed .git and .env files on sites you say are yours.');
+  const hosting = hostingOf(ins);
+  if (hosting === 'GitHub Pages') add(SEC, 'info', 'Hosted on GitHub Pages', `Only people with write access to the repository can change this page. The real protection is your GitHub account: two-factor authentication, and tokens limited to one repository with an expiry date.`);
+  if (repo?.secrets?.length) for (const s of repo.secrets) add(SEC, s.level, `${s.what} in the repository (${s.where})`, `Starts with ${s.sample}. ${repo.private ? 'The repository is private, but' : 'The repository is public, so anyone can copy it. Even after deleting it,'} it stays in the history: revoke it and create a new one.`);
+  if (repo?.risky?.length) add(SEC, 'warn', 'Files in the repository that often hold secrets', repo.risky.join(', '));
+  if (repo && !repo.error && !repo.secrets.length) add(SEC, 'ok', `No keys or tokens found in ${repo.files.length} repository file${repo.files.length === 1 ? '' : 's'}`);
+  if (repo?.error) add(SEC, 'info', 'Repository not checked', repo.error);
+  // ---- sharing & search
+  add(SHARE, f.title ? 'ok' : 'bad', f.title ? `Title: "${f.title.slice(0, 80)}"` : 'No page title');
+  add(SHARE, f.desc ? 'ok' : 'warn', f.desc ? 'Has a description for search results' : 'No meta description', f.desc ? f.desc.slice(0, 160) : 'Search engines and some apps show this under the title.');
+  add(SHARE, f.ogImage ? 'ok' : 'warn', f.ogImage ? 'Has a preview image for shares (og:image)' : 'No preview image when the link is shared', f.ogImage ? '' : 'Add <meta property="og:image"> and og:title, so links in messages and social posts look good.');
+  if (!f.icon) add(SHARE, 'info', 'No favicon / Home Screen icon');
+  if (!f.lang) add(SHARE, 'info', 'No language set (<html lang="…">)');
+  if (!f.h1.length) add(SHARE, 'info', 'No main heading (<h1>)');
+  if (f.noAlt) add(SHARE, 'warn', `${f.noAlt} image${f.noAlt > 1 ? 's have' : ' has'} no alt text`, 'Screen readers and search engines cannot tell what they show.');
+  const dead = f.links.filter(l => !l.href || l.href === '#' || /^javascript:/i.test(l.href) || /example\.(com|org)|yourusername|your-?name|placeholder/i.test(l.href));
+  if (dead.length) add(SHARE, 'bad', `${dead.length} link${dead.length > 1 ? 's go' : ' goes'} nowhere or to a placeholder`, dead.slice(0, 6).map(l => `"${l.text || '(no text)'}" → ${l.href || '(empty)'}`).join('; '));
+  if (/lorem ipsum|your (name|tagline|bio) here|placeholder|example\.com/i.test(f.text)) add(SHARE, 'bad', 'Placeholder text is still on the page', (f.text.match(/.{0,40}(lorem ipsum|your (name|tagline|bio) here|placeholder|example\.com).{0,40}/i) || [''])[0]);
+  // ---- speed & mobile
+  add(SPEED, f.viewport ? 'ok' : 'bad', f.viewport ? 'Set up for phone screens (viewport)' : 'Not set up for phone screens', f.viewport ? '' : 'Without <meta name="viewport"> iPhones show a shrunken desktop page.');
+  if (ins.ms) add(SPEED, ins.ms < 1000 ? 'ok' : ins.ms < 3000 ? 'warn' : 'bad', `The server answered in ${(ins.ms / 1000).toFixed(1)} s`);
+  const kb = Math.round((ins.bytes || 0) / 1024);
+  if (kb > 300) add(SPEED, 'warn', `The page source is large (${kb} KB)`);
+  if (f.scripts.length > 12) add(SPEED, 'warn', `${f.scripts.length} script files`, 'Many scripts slow down the first load on phones.');
+  return c;
+}
+
+async function scanRepo(rec, signal) {
+  const [o, r] = rec.repo.split('/');
+  const info = await gh(`/repos/${o}/${r}`);
+  const tree = await gh(`/repos/${o}/${r}/git/trees/${encodeURIComponent(info.default_branch || 'main')}?recursive=1`);
+  const blobs = (tree.tree || []).filter(x => x.type === 'blob');
+  const textish = /\.(html?|css|m?js|ts|jsx|tsx|json|md|txt|ya?ml|toml|py|rb|php|sh|xml|svg|ini|cfg|conf|env)$|(^|\/)(\.env[^/]*|\.npmrc|Dockerfile|\.gitignore|CNAME)$/i;
+  const files = [], secrets = [];
+  for (const b of blobs.filter(x => textish.test(x.path) && (x.size || 0) < 100000).slice(0, 40)) {
+    if (signal?.aborted) break;
+    const j = await gh(`/repos/${o}/${r}/git/blobs/${b.sha}`);
+    const text = new TextDecoder().decode(Uint8Array.from(atob(String(j.content || '').replace(/\s/g, '')), ch => ch.charCodeAt(0)));
+    files.push({ path: b.path, text });
+    secrets.push(...findSecrets(text, b.path));
+  }
+  const risky = blobs.map(x => x.path).filter(p => /(^|\/)(\.env(\.|$)|id_rsa|id_ed25519|.*\.pem$|.*\.p12$|.*\.key$|credentials|secrets?\.(json|ya?ml|txt))/i.test(p));
+  return { repo: rec.repo, private: !!info.private, paths: blobs.map(x => x.path).slice(0, 200), files, secrets, risky };
+}
+
+async function gatherEvidence(rec) {
+  const ev = rec.evidence = { steps: [] };
+  const step = (k, text) => { const i = ev.steps.findIndex(s => s.k === k); if (i >= 0) ev.steps[i].text = text; else ev.steps.push({ k, text }); refresh(rec); };
+  const sig = S.run.ctrl.signal;
+  const scanRepoToo = !!(rec.owner && rec.repo && S.settings.ghToken);
+  step('read', '… Reading the page' + (rec.owner ? ', its security settings and files that should not be public' : ' and its security settings'));
+  step('shot', '… Taking an iPhone screenshot');
+  if (scanRepoToo) step('repo', `… Checking the files in ${rec.repo} for leaked keys`);
+  const [ins, shot, repo] = await Promise.all([
+    relayCall('/inspect', { url: rec.url, owner: !!rec.owner }, sig)
+      .then(j => { step('read', j.error ? `✗ ${j.error}` : `✓ Read the page (code ${j.status}, ${Math.max(1, Math.round((j.bytes || 0) / 1024))} KB, ${((j.ms || 0) / 1000).toFixed(1)} s)`); return j; })
+      .catch(e => { step('read', '✗ Could not read the page: ' + relayExplain(e)); return { error: relayExplain(e), failed: true, headers: {}, probes: [] }; }),
+    relayCall('/render', { url: rec.url }, sig)
+      .then(j => { step('shot', '✓ iPhone screenshot taken'); return j; })
+      .catch(e => { step('shot', '✗ No screenshot: ' + relayExplain(e)); return { error: relayExplain(e) }; }),
+    scanRepoToo ? scanRepo(rec, sig)
+      .then(j => { step('repo', `✓ Checked ${j.files.length} file${j.files.length === 1 ? '' : 's'} in ${rec.repo}`); return j; })
+      .catch(e => { step('repo', `✗ Could not read ${rec.repo}: ${ghExplain(e, 'files')}`); return { error: ghExplain(e, 'files'), files: [], secrets: [], risky: [] }; }) : null,
+  ]);
+  if (S.run?.stopped) return;
+  if (ins.failed && !shot.screenshot) { ev.fatal = 'MAGI could not look at the page: ' + ins.error; return; }
+  const html = shot.html || ins.html || '';
+  const facts = pageFacts(html, ins.finalUrl || rec.url);
+  const secrets = findSecrets((ins.html || '') + '\n' + (shot.html || ''), 'the page source');
+  ev.inspect = { finalUrl: ins.finalUrl || rec.url, status: ins.status || shot.status || null, chain: ins.chain || [], headers: ins.headers || {}, ms: ins.ms, bytes: ins.bytes, httpRedirect: ins.httpRedirect, probes: ins.probes || [], error: ins.error || '' };
+  ev.render = shot.screenshot ? { screenshot: shot.screenshot, title: shot.title || '' } : { error: shot.error || '' };
+  ev.hosting = hostingOf(ev.inspect);
+  ev.facts = facts;
+  ev.pageHtml = (ins.html || shot.html || '').slice(0, 60000);
+  if (repo) ev.repo = { ...repo, files: repo.files.map(f => ({ path: f.path, text: f.text.slice(0, 20000) })) };
+  ev.checks = analyze(rec, ev.inspect, shot, facts, repo, secrets);
+  step('checks', `✓ ${ev.checks.filter(x => x.level === 'bad').length} problems, ${ev.checks.filter(x => x.level === 'warn').length} warnings, ${ev.checks.filter(x => x.level === 'ok').length} passed`);
+}
+
+const CHECK_ICON = { bad: '❌', warn: '⚠️', info: 'ℹ️', ok: '✅' };
+const LEVEL_ORDER = { bad: 0, warn: 1, info: 2, ok: 3 };
+/** The evidence, as text for the models. */
+function evidenceText(rec, compact = false) {
+  const ev = rec.evidence, f = ev.facts, ins = ev.inspect;
+  const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
+  let t = `TYPE: ${rec.presence ? 'social media / creator profile' : 'website'}${rec.owner ? ' (the owner asked for this review)' : ''}\n`;
+  t += `ADDRESS: ${rec.url}${ins.finalUrl !== rec.url ? ` → ends up at ${ins.finalUrl}` : ''} · code ${ins.status ?? '?'} · hosting: ${ev.hosting}\n`;
+  t += `SCREENSHOT: ${ev.render.screenshot ? 'an iPhone screenshot was taken (attached for models that can see images)' : 'none (' + ev.render.error + ')'}\n\n`;
+  t += "MAGI'S AUTOMATIC CHECKS (measured, reliable):\n" + ev.checks.slice().sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level])
+    .filter(x => !compact || x.level !== 'ok')
+    .map(x => `- ${CHECK_ICON[x.level]} [${x.group}] ${x.label}${x.detail && !compact ? ': ' + cut(x.detail, 260) : ''}`).join('\n') + '\n\n';
+  if (!rec.presence) {
+    const keep = ['strict-transport-security', 'content-security-policy', 'x-frame-options', 'x-content-type-options', 'referrer-policy', 'permissions-policy', 'server', 'x-powered-by', 'cache-control'];
+    const hs = keep.filter(k => ins.headers[k]).map(k => `${k}: ${cut(ins.headers[k], 160)}`);
+    if (hs.length) t += `SECURITY-RELATED RESPONSE HEADERS:\n${hs.join('\n')}\n\n`;
+  }
+  t += `PAGE TITLE: ${f.title || '(none)'}\nDESCRIPTION: ${f.desc || '(none)'}\nSHARE PREVIEW: title "${f.ogTitle || '-'}", text "${cut(f.ogDesc || '-', 200)}", image ${f.ogImage ? 'yes' : 'no'}\n`;
+  if (f.h1.length) t += `MAIN HEADING: ${f.h1.join(' | ')}\n`;
+  const links = f.links.slice(0, compact ? 15 : 40).map(l => `- "${l.text || '(no text)'}" → ${l.href || '(empty)'}`).join('\n');
+  if (links) t += `\nLINKS ON THE PAGE (${f.nLinks}):\n${links}\n`;
+  if (!rec.presence && f.scripts.length) t += `\nSCRIPT FILES: ${f.scripts.map(s => s.src + (s.sri ? ' (pinned)' : '')).slice(0, 12).join(', ')}\n`;
+  if (!rec.presence && f.forms.length) t += `FORMS: ${f.forms.map(x => `${x.method.toUpperCase()} ${x.action || '(same page)'} with ${x.fields} fields${x.password ? ', password' : ''}`).join('; ')}\n`;
+  if (f.iframes.length) t += `EMBEDDED FRAMES: ${f.iframes.join(', ')}\n`;
+  t += `\nVISIBLE TEXT (${f.words} words${f.words > (compact ? 250 : 900) ? ', shortened' : ''}):\n"""\n${f.text.split(' ').slice(0, compact ? 250 : 900).join(' ')}\n"""\n`;
+  if (ev.repo?.paths?.length && !compact) t += `\nREPOSITORY ${ev.repo.repo} (${ev.repo.private ? 'private' : 'public'}) FILES: ${ev.repo.paths.slice(0, 60).join(', ')}\n`;
+  return t;
+}
+/** Attach the screenshot for models that can see. */
+function withShot(rec, target, user, attach) {
+  const img = rec.evidence?.render?.screenshot;
+  if (!attach || !img || !canSee(target)) return user;
+  return [{ type: 'text', text: user }, { type: 'image_url', image_url: { url: img } }];
+}
+function validateSys(rec, seat, seeing) {
+  const red = seat.idx === rec.devilIdx;
+  const sys = [
+    `You are ${seat.label}, one of several AI models from different companies reviewing a live ${rec.presence ? 'social media profile' : 'web page'} together.`,
+    `Participants: ${participants(rec)}. Identities are hidden so that reviews are judged on merit.`,
+    dateNote(),
+    `In the transcript, your own earlier replies are marked "${seat.label} (you)".`,
+    'Rules:',
+    '- Base every finding on the EVIDENCE that MAGI collected with its own tools' + (seeing ? ' and on the attached iPhone screenshot. Judge the look and layout from the screenshot.' : '. You cannot see the screenshot: judge the look only from the page text and code, and say so.'),
+    "- Never invent findings. If the evidence does not show something, say \"not checked\" rather than guessing. MAGI's automatic checks were measured: do not contradict them without a clear reason.",
+    '- Quote the exact link, text, header or element you mean, and give each problem a concrete fix the owner can do (exact tag, setting or wording).',
+    `- Keep every reply under ${words(rec)} words. No preamble, no sign-off.`,
+    '- Refer to other participants by seat (e.g. "Seat B").',
+  ];
+  if (rec.compact) sys.push('- COMPACT MODE: write tersely. Bullet points only. Every word must carry information.');
+  if (red && !rec.presence) sys.push('- SPECIAL ROLE: you are the red team. Look at the site the way an attacker would, using only the evidence: what could someone read, copy, tamper with, impersonate or abuse? How could someone change this page without the owner\'s permission (the hosting account, the code repository, scripts loaded from other sites, the domain, forms, exposed files, leaked keys)? For each way in: how likely it is, the damage, and the exact fix. Describe risks and fixes only, never step-by-step attack instructions. If it is a simple static page with little to attack, say so plainly instead of inventing threats.');
+  if (red && rec.presence) sys.push('- SPECIAL ROLE: you are the tough critic. Say what makes this profile forgettable or generic, what a competitor could easily copy, and how easy it would be to impersonate (lookalike handles, copied photo or bio), plus what protects against that (verification, consistent handles and links, a linked website). Do not soften it.');
+  return sys.join('\n');
+}
+function validateIntro(rec, compact) {
+  return `${rec.presence ? 'PROFILE' : 'PAGE'}: ${rec.url}\n` +
+    (rec.purpose ? `WHAT IT IS FOR (from the owner): ${rec.purpose}\n` : 'The owner did not say what it is for: work it out from the page.\n') +
+    `\nEVIDENCE:\n${evidenceText(rec, compact)}\n`;
+}
+function validateMessages(rec, seat, n, prior, compact) {
+  const cats = rec.presence ? PRESENCE_CATS : SITE_CATS;
+  const seeing = n === 1 && !!rec.evidence.render.screenshot && canSee(seat);
+  let user = validateIntro(rec, compact || n > 1);
+  if (n === 1) {
+    user += '\nThis is the first round: you cannot see the other reviews yet. Review it independently. Reply in Markdown with exactly these sections:\n' +
+      '## First impression\n(2–3 sentences: what it is, who it is for, whether it works at a glance)\n' +
+      '## Strengths\n(bullets)\n' +
+      '## Problems\n(bullets, most important first; start each with [High], [Medium] or [Low], and give the exact fix)\n' +
+      `## Scores\n${cats.map(c => `${c}: N/10`).join('\n')}\n` +
+      '## Worth\n(one or two sentences: is it doing its job, and which single change would add the most value?)';
+  } else {
+    const last = n === rec.rounds;
+    const mine = prior.replace(new RegExp(`\\*\\*${seat.label}( · [a-z ]+)?:\\*\\*`, 'g'), m => m.replace(':**', ' (you):**'));
+    user += `\nREVIEWS SO FAR:\n\n${mine}\n\nThis is challenge round ${n - 1} of ${rec.rounds - 1}${last ? ' (the final round)' : ''}:\n` +
+      '1. Where another seat got something wrong, say so and why (check it against the evidence).\n' +
+      '2. The most important problem the others missed, if any.\n' +
+      '3. Where you agree, briefly.\n' +
+      `4. Your updated scores under "## Scores" (same categories: ${cats.join(', ')}), then a line starting "Changed:" saying what you changed and why (or "nothing").`;
+  }
+  return [{ role: 'system', content: validateSys(rec, seat, seeing) }, { role: 'user', content: withShot(rec, seat, user, n === 1) }];
+}
+function reportMessages(rec, compact) {
+  const cats = rec.presence ? PRESENCE_CATS : SITE_CATS;
+  const crowd = crowding(rec), kin = sameCompanyAsModerator(rec);
+  const red = rec.seats.find(s => s.idx === rec.devilIdx);
+  const seeing = !!rec.evidence.render.screenshot && canSee(rec.moderator);
+  const sys = 'You are the neutral moderator of a review panel of AI models from different companies. You did not take part. Write the final report faithfully from the evidence and the seats\' reviews: do not invent findings, and prefer MAGI\'s measured checks over guesses. Seats are anonymous: refer to them by seat. ' +
+    dateNote() + (seeing ? ' An iPhone screenshot of the page is attached.' : '');
+  const notes = (red ? `\n\nNote: ${red.label} played ${rec.presence ? 'the tough critic' : 'the red team (looking for weaknesses)'}; weigh its points on evidence.` : '') +
+    (crowd.length ? `\n\nNote: several seats were from the same company (${crowd.join(', ')}), so their agreement counts for less.` : '') +
+    (kin.length ? `\n\nNote: you are made by the same company as ${kin.join(' and ')}. Do not favour ${kin.length > 1 ? 'them' : 'it'}.` : '') +
+    (rec.rosterLog.length ? `\n\nRoster changes:\n- ${rec.rosterLog.join('\n- ')}` : '');
+  const user = validateIntro(rec, true) + `\nTHE PANEL'S REVIEWS:\n\n${transcript(rec, Infinity, compact)}${notes}\n\n` +
+    'Write the report in Markdown with exactly these sections, under 500 words in total:\n' +
+    '## Verdict\n(2–3 sentences: what it is, whether it does its job, and what it is worth as it stands)\n**Overall: N/100**\n' +
+    `## Scores\n(one line each: "Category: N/10 (short reason)" for ${cats.join(', ')}; base them on the seats' scores and the evidence)\n` +
+    (rec.presence
+      ? '## Uniqueness\n(what makes it stand out or blend in, and how easy it would be to copy or impersonate)\n'
+      : "## Security\n(each finding starts with [High], [Medium] or [Low] and gives the fix. Base it on MAGI's checks and the red team. Answer plainly: could someone change this page without the owner's permission, and how is that prevented? If nothing serious was found, say so.)\n") +
+    '## Top 5 fixes\n(numbered, most valuable first, each concrete enough to do today)\n' +
+    '## Where the seats disagree\n(bullets naming seats, or "None")\n' +
+    '## Confidence\n(High / Medium / Low, with one sentence why. Lower it if there was no screenshot, the page could not be fully read, or the seats disagreed on scores by 3 or more.)';
+  return [{ role: 'system', content: sys }, { role: 'user', content: withShot(rec, rec.moderator, user, true) }];
+}
+const overallOf = rec => Number(((rec.summary?.text || '').match(/Overall:?\s*\**\s*(\d{1,3})\s*\/\s*100/i) || [])[1]) || null;
+
+async function startValidate(from) {
+  if (S.run) return toast('Something is already running');
+  const url = normURL(from ? from.url : S.vUrl);
+  if (!url) return toast('Type a web address first, e.g. your-site.com');
+  if (!relayURL()) { toast('Validate needs your free relay. Add its address in Settings → Validate.', 5000); return switchTab('settings'); }
+  if (!availableModels().length && !Object.values(S.settings.keys).some(Boolean)) { toast('Add at least one free API key or custom AI first'); return switchTab('settings'); }
+  const btn = $('#startBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking which models are free…'; }
+  if (catalogStale()) await refreshCatalog();
+  let seats, notices, mod;
+  if (from?.panel) ({ seats, notices, mod } = pickPanel(from.panel));
+  else { const plan = planTable(); seats = plan.seats.map((m, i) => m && seatFromModel(m, i)).filter(Boolean); notices = plan.notices; mod = plan.moderator; }
+  if (seats.length < 2) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Start validation'; }
+    return toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
+  }
+  const presence = isPresence(url);
+  const pick = from || (S.vPick && S.vPick.url === url ? S.vPick : null);
+  const purpose = (from ? from.purpose || '' : S.draft).trim();
+  // Seats that can see pictures first, so the screenshot reaches as many reviewers as possible; the red team goes last.
+  const rec = {
+    id: uid(), createdAt: Date.now(), kind: 'validate', url, question: url, purpose, presence,
+    owner: !presence && (from ? !!from.owner : S.vOwner), repo: !presence && pick?.repo ? pick.repo : null,
+    parentId: pick?.buildId || null, parentQuestion: pick?.buildQ || '',
+    rounds: S.settings.rounds, words: (LENGTHS[S.settings.length] || 250) + 100,
+    devil: true, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: S.settings.compact,
+    seats, devilIdx: seats[seats.length - 1].idx,
+    moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
+    notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', evidence: null,
+  };
+  if (!from) { S.draft = ''; S.vUrl = ''; S.vPick = null; }
+  S.current = rec; S.open.clear(); S.buildDraft = null;
+  await DB.put(rec);
+  window.scrollTo(0, 0);
+  runValidate(rec);
+}
+async function runValidate(rec) {
+  S.run = { rec, ctrl: new AbortController(), stopped: false };
+  rec.status = 'running'; wakeLock(true); render();
+  try {
+    if (!rec.evidence?.checks) await gatherEvidence(rec);
+    if (S.run.stopped) return;
+    if (rec.evidence.fatal) { rec.notices.push(rec.evidence.fatal); return; }
+    await DB.put(rec);
+    for (let n = rec.feed.length + 1; n <= rec.rounds; n++) {
+      if (S.run.stopped) break;
+      const active = rec.seats.filter(s => s.status === 'active');
+      if (active.length < 1) { rec.notices.push('No models are left on the panel. Going straight to the report.'); break; }
+      if (n > 1 && active.length < 2) break;
+      const round = { n, title: n === 1 ? 'Independent reviews' : `Challenge ${n - 1}`, turns: [] };
+      rec.feed.push(round);
+      const prior = transcript(rec, n), priorShort = transcript(rec, n, true);
+      const jobs = active.map(seat => {
+        const turn = { id: uid(), seatIdx: seat.idx, label: seat.label + (seat.idx === rec.devilIdx ? (rec.presence ? ' · critic' : ' · red team') : ''), color: seat.color, text: '', status: 'streaming', notes: [] };
+        round.turns.push(turn);
+        return runTurn(rec, seat, turn, () => validateMessages(rec, seat, n, turn.compact ? priorShort : prior, turn.compact), n);
+      });
+      render();
+      await Promise.all(jobs);
+      await DB.put(rec);
+    }
+    if (!S.run.stopped) await runReport(rec);
+  } catch (e) {
+    console.error(e);
+    rec.notices.push('Unexpected error: ' + (e.message || e));
+  } finally {
+    rec.status = S.run?.stopped ? 'stopped' : 'done';
+    S.run = null; wakeLock(false); document.title = 'MAGI';
+    await DB.put(rec); render();
+  }
+}
+async function runReport(rec) {
+  if (!rec.feed.some(r => r.turns.some(t => t.status === 'done'))) { rec.notices.push('No reviews were written, so there is no report.'); return; }
+  if (!rec.moderator) { rec.notices.push('No model was available to write the report.'); return; }
+  rec.moderator.status = 'active';
+  rec.summary = { id: 'summary', label: 'Moderator', color: MOD_COLOR, text: '', status: 'streaming', notes: [] };
+  render();
+  const ok = await runTurn(rec, rec.moderator, rec.summary, () => reportMessages(rec, rec.summary.compact), 0, { temperature: 0.3 });
+  if (ok && /##\s*Confidence\s*\n+\s*[*_]*\s*High/i.test(rec.summary.text) && !rec.evidence.render.screenshot)
+    rec.summary.notes.push('⚠ The moderator rated confidence High, but there was no screenshot, so the look was judged from the code only. Treat it as Medium.');
+}
+/** What a Fix-it build gets to work from: the report, the failed checks and the current files. */
+function validateContext(parent) {
+  const cut = (t, n) => (t.length > n ? t.slice(0, n) + '\n…(cut)' : t);
+  const ev = parent.evidence || {};
+  let c = `MAGI reviewed ${parent.url}${parent.purpose ? ` (what it is for: ${parent.purpose})` : ''}.\n`;
+  if (parent.summary?.status === 'done') c += `\nThe panel's report:\n${cut(parent.summary.text, 3500)}\n`;
+  const fails = (ev.checks || []).filter(x => x.level === 'bad' || x.level === 'warn');
+  if (fails.length) c += `\nMAGI's automatic checks that failed:\n${fails.map(x => `- ${x.label}${x.detail ? ': ' + x.detail.slice(0, 200) : ''}`).join('\n')}\n`;
+  const files = ev.repo?.files?.filter(f => !/\.(md|txt)$/i.test(f.path) || /readme/i.test(f.path)) || [];
+  if (files.length) {
+    let budget = 24000, out = '';
+    for (const f of files) {
+      const block = `File: \`${f.path}\`\n\`\`\`\n${f.text.trimEnd()}\n\`\`\`\n\n`;
+      if (block.length > budget) { out += `(${f.path} not shown: too long)\n`; continue; }
+      out += block; budget -= block.length;
+    }
+    c += `\nTHE CURRENT FILES in ${parent.repo}:\n\n${out}`;
+  } else if (ev.pageHtml && !parent.presence) {
+    c += `\nTHE CURRENT PAGE SOURCE (as served at ${ev.inspect?.finalUrl || parent.url}):\nFile: \`index.html\`\n\`\`\`html\n${cut(ev.pageHtml, 18000)}\n\`\`\`\n`;
+  }
+  return c.trim();
+}
+function fixItText(rec) {
+  return rec.presence
+    ? "Using MAGI's report, write an improved version of this profile: 3 bio options, a profile photo and banner direction, pinned post ideas, what the link in bio should point to, and a 2-week content plan. Fix every problem in the report."
+    : "Fix the problems in MAGI's report for this page. Apply the Top 5 fixes and every High or Medium security fix that can be made in the files. Keep the design, content and links that already work. Output every changed file complete (File: path, then the code block), and list anything I must do myself outside the files (GitHub, DNS or account settings).";
+}
+
+// ---- screens
+function checksHTML(checks) {
+  const groups = ['Security', 'Sharing & search', 'Speed & mobile'].filter(g => checks.some(x => x.group === g));
+  return groups.map(g => {
+    const list = checks.filter(x => x.group === g).sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]);
+    const main = list.filter(x => x.level === 'bad' || x.level === 'warn'), rest = list.filter(x => x.level === 'info' || x.level === 'ok');
+    const li = x => `<li class="ck ${x.level}"><span>${CHECK_ICON[x.level]}</span><div><b>${esc(x.label)}</b>${x.detail ? `<div class="small muted">${esc(x.detail)}</div>` : ''}</div></li>`;
+    return `<div class="ckgroup"><div class="ckh">${esc(g)} <span class="small muted">${main.length ? `${main.length} to fix` : 'all good'}</span></div>
+      <ul class="cklist">${main.map(li).join('')}</ul>
+      ${rest.length ? `<details><summary class="small">Passed and notes (${rest.length})</summary><ul class="cklist">${rest.map(li).join('')}</ul></details>` : ''}</div>`;
+  }).join('');
+}
+function evidenceHTML(rec) {
+  const ev = rec.evidence;
+  if (!ev) return '';
+  const img = ev.render?.screenshot;
+  const ins = ev.inspect;
+  return `<section class="verdict evidence"><div class="vh">🧪 EVIDENCE <span class="model">measured by MAGI</span></div>
+    ${!ev.checks ? `<ul class="steps">${ev.steps.map(s => `<li>${esc(s.text)}</li>`).join('')}</ul>` : ''}
+    ${img ? `<img class="shot${S.open.has('shot') ? ' big' : ''}" src="${img}" alt="iPhone screenshot of the page" data-act="shotZoom">` : ''}
+    ${ev.checks ? checksHTML(ev.checks) : ''}
+    ${ins ? `<details class="small"><summary>Page details</summary><div class="small muted" style="overflow-wrap:anywhere">
+      Address: ${esc(ins.finalUrl)}<br>Code: ${esc(ins.status ?? '?')} · hosting: ${esc(ev.hosting)}${ins.ms ? ` · server answered in ${(ins.ms / 1000).toFixed(1)} s` : ''}${ins.bytes ? ` · ${Math.round(ins.bytes / 1024)} KB` : ''}
+      ${ins.chain?.length > 1 ? `<br>Redirects: ${ins.chain.map(x => esc(x.status + ' ' + x.url)).join(' → ')}` : ''}
+      ${ev.repo?.paths ? `<br>Repository ${esc(ev.repo.repo)} (${ev.repo.private ? 'private' : 'public'}): ${ev.repo.paths.length} files` : ''}
+      <br>Steps: ${ev.steps.map(s => esc(s.text)).join(' · ')}</div></details>` : ''}
+  </section>`;
+}
+function validateHTML(rec) {
+  const running = S.run && S.run.rec === rec;
+  const score = overallOf(rec);
+  let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🔎 validate · ${rec.presence ? 'social profile' : 'website'}${rec.owner ? ' · your site (deeper checks)' : ''} · ${rec.rounds} round${rec.rounds > 1 ? 's' : ''}</div>
+    ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ From build: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
+    <div class="q"><a href="${esc(rec.url)}" target="_blank" rel="noopener">${esc(rec.url)}</a></div>
+    ${rec.purpose ? `<div class="small muted" style="margin-top:4px">${esc(rec.purpose)}</div>` : ''}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${s.idx === rec.devilIdx ? (rec.presence ? ' (critic)' : ' (red team)') : ''}${rec.evidence?.render?.screenshot && canSee(s) ? ' 👁' : ''}</span>`).join('')}
+    ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
+  for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  const crowd = crowding(rec);
+  if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less.</div>`;
+  const s = rec.summary;
+  if (s) {
+    h += `<section class="verdict" data-turn="summary"><div class="vh">🔎 MAGI REPORT${score ? ` <span class="score">${score}/100</span>` : ''} <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span>${s.status === 'streaming' && S.run ? `<button class="btn sm skip" data-skip="summary">⏭ Skip</button>` : ''}</div>
+      ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}${errorsHTML(s)}
+      <div class="body${clampCls('summary', 'tall')}">${bodyHTML(s)}</div>${moreHTML('summary')}</section>`;
+  }
+  h += evidenceHTML(rec);
+  const actions = [];
+  if (!running) {
+    if (s?.status === 'done') actions.push(`<button class="btn primary" data-act="fixIt">🛠 ${rec.presence ? 'Improve it' : 'Fix it'}</button>`);
+    else if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write report now</button>`);
+    actions.push(`<button class="btn" data-act="newDebate">New</button>`);
+    actions.push(`<button class="btn" data-act="share">Share</button>`);
+    actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
+    actions.push(`<button class="btn" data-act="reask">Check again</button>`);
+  }
+  if (actions.length) h += `<div class="actions">${actions.join('')}</div>`;
+  if (!running && S.buildDraft !== null) {
+    h += `<div class="card" id="buildCard"><div class="small muted" style="margin-bottom:6px">The team rewrites it using the report${rec.evidence?.repo?.files?.length ? ` and the current files in ${esc(rec.repo)}` : rec.presence ? '' : ' and the page source'}. When it's done, use 📤 Send to GitHub to get the fixes as a pull request.</div>
+      <textarea id="buildQ"></textarea>
+      <div class="row" style="margin-top:10px"><button class="btn primary grow" id="buildBtn" data-act="buildStart">Start build</button><button class="btn" data-act="buildCancel">Cancel</button></div></div>`;
+  }
+  for (const r of rec.feed) {
+    h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
+    h += r.turns.map(turnHTML).join('');
+  }
+  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  return h;
+}
+function validateSetupHTML() {
+  const u = normURL(S.vUrl), presence = u && isPresence(u);
+  const sites = [];
+  for (const d of S.history) if (d.kind === 'build') for (const x of d.sent || []) if (x.site && !sites.some(y => y.url === x.site)) sites.push({ url: x.site, repo: x.repo, buildId: d.id, buildQ: d.question });
+  let h = `<div class="card">
+    <input type="url" id="vUrl" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="your-site.com or instagram.com/yourname" value="${esc(S.vUrl)}">
+    ${sites.length ? `<div class="small muted" style="margin:10px 0 6px">Or one of your builds:</div><div class="row wrap">${sites.slice(0, 6).map((x, i) => `<button class="btn sm" data-vpick="${i}">🛠 ${esc(x.url.replace(/^https:\/\//, '').replace(/\/$/, ''))}</button>`).join('')}</div>` : ''}
+    <textarea id="question" style="margin-top:10px;min-height:70px" placeholder="What is it for? (optional)&#10;e.g. My link-in-bio page for my bakery's Instagram"></textarea>
+    ${presence
+      ? '<p class="small muted" style="margin:8px 0 0">📱 Social profile: the panel focuses on looks, uniqueness and the bio. No security checks (it\'s not your server).</p>'
+      : `<label class="toggle"><div><div class="t">This is my site</div><div class="d">Also looks for files that should never be public (.git, .env) and leaked keys${S.vPick?.repo && S.vPick.url === u ? `, and checks the files in ${esc(S.vPick.repo)}` : ''}. Only use this on sites you own.</div></div><span class="switch"><input type="checkbox" id="vOwner"${S.vOwner ? ' checked' : ''}><span></span></span></label>`}
+  </div>`;
+  if (!relayURL()) h += `<div class="card warn"><b>Validate needs your relay.</b> It's the same free Cloudflare Worker as GitHub Models: it reads the page for MAGI and takes an iPhone screenshot. <button class="btn sm" data-act="goSettings">Set it up</button></div>`;
+  else if (S.settings.relayInfo && S.settings.relayInfo.version < 2) h += `<div class="card warn"><b>Your relay needs updating</b> to the latest code before Validate can use it. <a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Guide ↗</a></div>`;
+  h += `<p class="small muted" style="margin:6px 2px 0">MAGI reads the page and takes a screenshot, runs its own checks, then the panel reviews it (one seat plays red team) and the moderator writes a report with scores and the top fixes. The red team only looks: nothing is attacked and no passwords are tried.</p>`;
+  return h;
 }
 
 // ---------------------------------------------------------------- failure prompt (modal)
@@ -1867,11 +2469,11 @@ function patch(rec, turn) {
 
 function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
-  $('#topstatus').innerHTML = S.run ? `<span class="live">● ${S.run.rec.kind === 'build' ? 'building' : 'debating'}</span>` : '';
+  $('#topstatus').innerHTML = S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating' }[S.run.rec.kind] || 'debating'}</span>` : '';
   const main = $('#main');
   if (S.tab === 'settings') main.innerHTML = settingsHTML();
   else if (S.tab === 'history') main.innerHTML = historyHTML();
-  else main.innerHTML = S.current ? (S.current.kind === 'build' ? buildHTML(S.current) : debateHTML(S.current)) : setupHTML();
+  else main.innerHTML = S.current ? ({ build: buildHTML, validate: validateHTML }[S.current.kind] || debateHTML)(S.current) : setupHTML();
   decorate();
   const ta = $('#question');
   if (ta) ta.value = S.draft;
@@ -1920,14 +2522,14 @@ function setupHTML() {
       <p class="muted small">To start, add at least one free API key (two or more works best). It takes about 2 minutes per provider, and keys stay on this iPhone.</p>
       <button class="btn primary block" data-act="goSettings">Add free API keys</button></div>`;
   }
-  const build = S.mode === 'build';
-  h += `<div class="seg" style="margin:14px 0 4px"><button data-mode="debate" class="${build ? '' : 'on'}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button></div>
-    <h1>${build ? 'New build' : 'New debate'}</h1>
-    <div class="card">${build
+  const build = S.mode === 'build', val = S.mode === 'validate';
+  h += `<div class="seg" style="margin:14px 0 4px"><button data-mode="debate" class="${S.mode === 'debate' ? 'on' : ''}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button><button data-mode="validate" class="${val ? 'on' : ''}">🔎 Validate</button></div>
+    <h1>${build ? 'New build' : val ? 'Validate a page' : 'New debate'}</h1>
+    ${val ? validateSetupHTML() : `<div class="card">${build
       ? `<textarea id="question" placeholder="Describe your idea and what the team should produce…&#10;e.g. A website for my bakery with online pre-orders. Write a step-by-step build and deployment guide."></textarea>${buildPresetsHTML('question')}
          <p class="small muted" style="margin:8px 0 0">The first seat writes a draft, each seat after it rewrites and improves the whole document, then everyone reviews it and the editor writes the final version.</p>`
-      : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}</div>
-    <h2>At the table</h2><div class="card">`;
+      : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}</div>`}
+    <h2>${val ? 'The panel' : 'At the table'}</h2><div class="card">`;
   if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
@@ -1939,18 +2541,18 @@ function setupHTML() {
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
     <h2>Options</h2><div class="card">
-      <div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : 'Rounds (1 = opening statements only)'}</div>
+      <div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : val ? 'Rounds (1 = independent reviews only; 2 or more adds challenge rounds)' : 'Rounds (1 = opening statements only)'}</div>
       <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
-      ${toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
-      ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
+      ${val ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
+      ${val ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
-    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : 'Start debate'}</button>
-    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck ? 1 : 0)} free requests · keep MAGI open while it runs</p>`;
+    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : 'Start debate'}</button>
+    <p class="small muted" style="text-align:center">About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''} · keep MAGI open while it runs</p>`;
   return h;
 }
 
@@ -2049,8 +2651,9 @@ function historyHTML() {
   if (!S.history.length) return h + `<p class="muted">No debates yet. Your debates are saved on this iPhone only.</p>`;
   for (const d of S.history) {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
-    const fu = d.kind === 'build' ? '<span class="badge">build</span>' : d.parentId ? '<span class="badge">follow-up</span>' : '';
-    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.kind === 'build' ? '🛠 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
+    const sc = d.kind === 'validate' && overallOf(d);
+    const fu = d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
+    h += `<button class="hitem" data-open="${d.id}"><div class="hq">${d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
       <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
   }
   h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
@@ -2101,6 +2704,11 @@ function settingsHTML() {
       <div class="row"><input class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste GitHub token (github_pat_…)" data-ghtoken="1" value="${esc(st.ghToken || '')}" style="flex:1;min-width:0"></div>
       <div class="row" style="margin-top:8px"><a class="btn sm" href="${GH_TOKEN_URL}" target="_blank" rel="noopener">Create token ↗</a>
       ${st.ghToken ? '<button class="btn sm" data-act="ghTest">Test</button><button class="btn sm danger" data-act="ghRemove">Remove</button>' : ''}</div></div>
+    <h2>Validate</h2>
+    <div class="card prov"><div class="row"><h3 class="grow">Your relay</h3><span class="status">${relayStatusHTML()}</span></div>
+      <p class="small muted" style="margin:4px 0 8px">Validate uses the same free Cloudflare relay as GitHub Models: it reads pages for MAGI (browsers block apps from reading other websites) and takes iPhone screenshots with Cloudflare's free Browser Run (about 10 minutes of browser time a day, roughly 100 checks). If you set the relay up before, paste in the new relay code (guide step 2). Screenshots need guide step 5.</p>
+      <div class="row"><input class="grow" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Relay address, e.g. magi-relay.you.workers.dev" data-relay="1" value="${esc(st.relay || '')}" style="flex:1;min-width:0"></div>
+      <div class="row" style="margin-top:8px"><a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Relay setup guide ↗</a>${st.relay ? '<button class="btn sm" data-act="relayCheck">Check relay</button>' : ''}</div></div>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
@@ -2215,8 +2823,10 @@ async function switchTab(tab) {
   window.scrollTo(0, 0);
 }
 function debateMarkdown(rec) {
-  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI ${rec.kind === 'build' ? 'build' : 'debate'}_\n\n`;
-  if (rec.summary?.text) out += `## MAGI verdict (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
+  let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI ${rec.kind || 'debate'}_\n\n`;
+  if (rec.purpose) out += `${rec.purpose}\n\n`;
+  if (rec.summary?.text) out += `## MAGI ${rec.kind === 'validate' ? 'report' : 'verdict'} (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
+  if (rec.evidence?.checks) out += `## MAGI's automatic checks\n\n${rec.evidence.checks.slice().sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]).map(x => `- ${CHECK_ICON[x.level]} ${x.label}${x.detail ? ': ' + x.detail : ''}`).join('\n')}\n\n`;
   if (rec.factcheck?.status === 'done') {
     out += `## Live fact-check (${rec.factcheck.modelName})\n\n${rec.factcheck.text}\n\n`;
     if (rec.factcheck.sources?.length) out += rec.factcheck.sources.map((x, i) => `${i + 1}. [${x.title}](${x.url})`).join('\n') + '\n\n';
@@ -2245,7 +2855,7 @@ async function shareDebate(rec) {
     const a = b ? b.dataset.s : 'close';
     el.classList.add('hidden');
     if (a === 'share') {
-      try { await navigator.share({ title: 'MAGI debate', text }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(text); toast('Copied to clipboard'); } }
+      try { await navigator.share({ title: rec.kind === 'validate' ? 'MAGI report' : 'MAGI debate', text }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(text); toast('Copied to clipboard'); } }
     } else if (a === 'copy') {
       try { await navigator.clipboard.writeText(text); toast('Copied to clipboard'); } catch { toast('Copy failed'); }
     } else if (a === 'delete') {
@@ -2292,7 +2902,7 @@ async function importData(file) {
 
 document.addEventListener('click', async e => {
   const t = e.target;
-  if (!t.closest('a, button, summary, details, select, input, textarea')) {
+  if (!t.closest('a, button, summary, details, select, input, textarea, [data-act]')) {
     const card = t.closest('[data-toggle], .turn, .verdict');
     const id = card && (card.dataset.toggle || card.dataset.turn);
     if (id) {
@@ -2359,7 +2969,16 @@ document.addEventListener('click', async e => {
   }
   if (t.closest('[data-copycode]')) { const pre = t.closest('pre'); return copyText(pre.querySelector('code')?.textContent || '', 'Code copied'); }
   const mode = t.closest('[data-mode]');
-  if (mode) { S.mode = mode.dataset.mode; return render(); }
+  if (mode) { S.mode = mode.dataset.mode; if (S.mode === 'validate') await loadHistory(); return render(); }
+  const vp = t.closest('[data-vpick]');
+  if (vp) {
+    const sites = [];
+    for (const d of S.history) if (d.kind === 'build') for (const x of d.sent || []) if (x.site && !sites.some(y => y.url === x.site)) sites.push({ url: x.site, repo: x.repo, buildId: d.id, buildQ: d.question });
+    const x = sites[Number(vp.dataset.vpick)]; if (!x) return;
+    S.vPick = x; S.vUrl = x.url; S.vOwner = true;
+    if (!S.draft.trim()) S.draft = x.buildQ.slice(0, 300);
+    return render();
+  }
   const bp = t.closest('[data-bpreset]');
   if (bp) {
     const ta = $('#' + bp.dataset.for); if (!ta) return;
@@ -2372,6 +2991,14 @@ document.addEventListener('click', async e => {
   if (!act) return;
   const cur = S.current;
   if (act === 'buildNew') return startBuild(null);
+  if (act === 'validateNew') return startValidate(null);
+  if (act === 'relayCheck') return relayCheck();
+  if (act === 'shotZoom') { S.open.has('shot') ? S.open.delete('shot') : S.open.add('shot'); return render(); }
+  if (act === 'fixIt') { S.buildDraft = fixItText(cur); S.followDraft = null; render(); $('#buildCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  if (act === 'bValidate') {
+    const x = [...(cur.sent || [])].reverse().find(y => y.site);
+    return startValidate({ url: x.site, repo: x.repo, owner: true, buildId: cur.id, buildQ: cur.question, purpose: cur.question.slice(0, 300), panel: cur });
+  }
   if (act === 'buildOpen') { S.buildDraft = ''; S.followDraft = null; render(); $('#buildCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
   if (act === 'buildCancel') { S.buildDraft = null; return render(); }
   if (act === 'buildStart') return startBuild(cur);
@@ -2394,12 +3021,18 @@ document.addEventListener('click', async e => {
   if (act === 'followUp') { S.buildDraft = null; S.followDraft = ''; render(); const c = $('#followCard'); c?.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => $('#followQ')?.focus(), 300); return; }
   if (act === 'toggleAll') {
     if (S.open.size) S.open.clear();
-    else { const r = S.current; ['summary', 'factcheck', 'notes', ...r.feed.flatMap(x => x.turns.map(t => t.id))].forEach(id => S.open.add(id)); }
+    else { const r = S.current; ['summary', 'factcheck', 'notes', 'evidence', ...r.feed.flatMap(x => x.turns.map(t => t.id))].forEach(id => S.open.add(id)); }
     return render();
   }
   if (act === 'followCancel') { S.followDraft = null; return render(); }
   if (act === 'followStart') return startFollowUp(S.current);
-  if (act === 'reask') { S.mode = S.current.kind === 'build' ? 'build' : 'debate'; S.draft = S.current.question; S.current = null; render(); return window.scrollTo(0, 0); }
+  if (act === 'reask') {
+    const c = S.current;
+    S.mode = c.kind || 'debate';
+    if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
+    else S.draft = c.question;
+    S.current = null; render(); return window.scrollTo(0, 0);
+  }
   if (act === 'summarize') return summarizeNow(S.current);
   if (act === 'share') return S.current.kind === 'build' ? buildShare(S.current) : shareDebate(S.current);
   if (act === 'refreshModels') {
@@ -2418,10 +3051,13 @@ document.addEventListener('input', e => {
   if (e.target.id === 'question') S.draft = e.target.value;
   if (e.target.id === 'followQ') S.followDraft = e.target.value;
   if (e.target.id === 'buildQ') S.buildDraft = e.target.value;
+  if (e.target.id === 'vUrl') S.vUrl = e.target.value;
 });
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.dataset.set) { S.settings[t.dataset.set] = t.checked; saveSettings(); return render(); }
+  if (t.id === 'vOwner') { S.vOwner = t.checked; return; }
+  if (t.id === 'vUrl') { S.vUrl = t.value.trim(); if (S.vPick && normURL(S.vUrl) !== S.vPick.url) S.vPick = null; return render(); }
   if (t.dataset.chk !== undefined && S.current) {
     S.current.checks = S.current.checks || {};
     S.current.checks[t.dataset.chk] = t.checked;
@@ -2435,7 +3071,7 @@ document.addEventListener('change', async e => {
   if (t.dataset.ghtoken) { S.settings.ghToken = t.value.trim(); S.settings.ghLogin = ''; saveSettings(); if (S.settings.ghToken) ghCheckToken(); else render(); return; }
   if (t.dataset.key || t.dataset.relay) {
     const p = t.dataset.key || 'github';
-    if (t.dataset.relay) S.settings.relay = t.value.trim(); else S.settings.keys[p] = t.value.trim();
+    if (t.dataset.relay) { S.settings.relay = t.value.trim(); S.settings.relayInfo = null; } else S.settings.keys[p] = t.value.trim();
     saveSettings();
     delete S.catalog.providers[p];
     if (ready(p)) {
@@ -2450,7 +3086,9 @@ document.addEventListener('change', async e => {
       }
       saveCatalog();
     }
-    return render();
+    render();
+    if (t.dataset.relay && S.settings.relay) relayCheck();
+    return;
   }
   if (t.id === 'importFile' && t.files[0]) { await importData(t.files[0]); t.value = ''; }
 });

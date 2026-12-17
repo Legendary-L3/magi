@@ -60,7 +60,7 @@ h2 { font-size: 18px; margin: 22px 0 10px; }
 .card.warn { border-color: rgba(255, 181, 71, .5); background: rgba(255, 181, 71, .07); }
 .card.hero { background: linear-gradient(160deg, #18203a, #131828); }
 
-textarea, input[type=text], input[type=password], select {
+textarea, input[type=text], input[type=password], input[type=url], select {
   width: 100%; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
   padding: 11px 12px; outline: none; font-size: 16px;
 }
@@ -215,3 +215,21 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .ghlog { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .ghlog:empty { display: none; }
 .ghlog .ok, .ghlog a { color: var(--accent); }
+
+/* Validate */
+.verdict.evidence { background: linear-gradient(var(--panel), var(--panel)) padding-box, linear-gradient(135deg, #81e6a0, #4fc3f7) border-box; }
+.verdict.evidence .vh { color: #81e6a0; }
+.verdict .vh .score { letter-spacing: 0; background: var(--line); color: var(--text); border-radius: 99px; padding: 1px 9px; font-size: 13px; }
+.evidence .steps { list-style: none; padding: 0; margin: 10px 0 0; font-size: 14px; }
+.evidence .steps li { margin: 4px 0; }
+.evidence .shot { display: block; width: 46%; max-width: 220px; margin: 12px auto 4px; border-radius: 14px; border: 1px solid var(--line); cursor: zoom-in; }
+.evidence .shot.big { width: 100%; max-width: 420px; cursor: zoom-out; }
+.ckgroup { margin-top: 12px; }
+.ckh { font-weight: 700; font-size: 14px; margin-bottom: 4px; }
+.ckh .small { font-weight: 500; margin-left: 6px; }
+.cklist { list-style: none; padding: 0; margin: 4px 0; }
+.ck { display: flex; gap: 8px; align-items: flex-start; padding: 5px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.ck:first-child { border-top: 0; }
+.ck > span { flex: none; width: 20px; text-align: center; }
+.ck > div { min-width: 0; overflow-wrap: anywhere; }
+.evidence details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
