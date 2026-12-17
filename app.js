@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.27';
+const APP_VERSION = '1.28';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -438,10 +438,16 @@ function planTable() {
   });
   seats.forEach((m, i) => {
     if (m) return;
-    const pick = rankModels({ exclude, makers, providers: prov })[0];
-    if (!pick) return;
-    if (S.settings.diverse && makers.has(pick.maker) && seats.filter(Boolean).length >= 2) {
-      notices.push(`Seat ${'ABCD'[i]} left empty: no free model from a different company is available, and "One seat per company" is on.`);
+    // Auto only seats well-known models: little-known ones tend to hang or fail. They're used only to reach the 2 seats a debate needs.
+    const ranked = rankModels({ exclude, makers, providers: prov });
+    const filled = seats.filter(Boolean).length;
+    const pick = ranked.filter(m => m.score >= 60)[0] || (filled < 2 ? ranked[0] : null);
+    if (!pick) {
+      if (ranked.length) notices.push(`Seat ${'ABCD'[i]} left empty: the only free models left are little-known ones that often hang or fail. You can still pick one for this seat yourself.`);
+      return;
+    }
+    if (S.settings.diverse && makers.has(pick.maker) && filled >= 2) {
+      notices.push(`Seat ${'ABCD'[i]} left empty: no well-known free model from a different company is available, and "One seat per company" is on.`);
       return;
     }
     seats[i] = pick; take(pick);
