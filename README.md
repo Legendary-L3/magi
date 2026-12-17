@@ -23,6 +23,9 @@ Three modes: **◎ Debate** a question, **🛠 Build** a document or code togeth
 
 Options: 1–4 rounds, reply length, and a **devil's advocate** (the last seat argues against the consensus).
 
+## 📂 About one of your repositories
+On the Debate or Build screen, tap **📂 About one of my repositories…** and pick one (it uses your Send-to-GitHub token). MAGI loads its most important files (README, config, main code first; skips node_modules, build output and lock files) and every seat sees as much code as its free limit allows: Gemini sees the most, Groq models a trimmed version. Seats are asked to cite files and suggest concrete changes. **🛠 Build** from that debate gets the current files, changes them, and **📤 Send to GitHub** goes back to the same repository. Best for small and medium projects: a very long file is shown only in part, and builds can't rewrite a huge file in one piece.
+
 ## Build track
 Turn a debate (🛠 **Build** under the verdict) or a fresh idea (the **Build** tab on the start screen) into one practical document, such as a deployment guide, project plan, checklist or starter code:
 1. The seat the debate's verdict backed writes the first draft.

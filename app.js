@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.33';
+const APP_VERSION = '1.34';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -206,6 +206,8 @@ const S = {
   cPersona: null,    // Create: id of the persona in the picture
   personas: [],      // saved personas (👤)
   capOpts: null,     // last caption settings
+  repoPick: null,    // 📂 the repository the next debate or build is about { repo, branch, paths, files }
+  repoLoading: null,
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -692,7 +694,7 @@ function participants(rec) {
 const todayStr = () => new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 const dateNote = () => `Today is ${todayStr()}. Your training data may be out of date: for anything that changes over time (AI model names and versions, prices, free-tier limits, APIs, laws), say it may have changed and should be checked, rather than stating old values as current.`;
 const words = rec => rec.compact ? Math.round((rec.words || 250) * 0.6) : rec.words;
-function seatMessages(rec, seat, n, prior) {
+function seatMessages(rec, seat, n, prior, compact = false) {
   const sys = [
     `You are ${seat.label}, one of several AI models from different companies taking part in a structured debate.`,
     `Participants: ${participants(rec)}. Identities are hidden so that arguments are judged on merit, not on who made them.`,
@@ -709,7 +711,7 @@ function seatMessages(rec, seat, n, prior) {
   const devil = rec.devil && seat.idx === rec.devilIdx && (n >= 2 || rec.rounds === 1);
   if (devil) sys.push(`- SPECIAL ROLE: you are the devil's advocate. Identify the position most participants lean towards and argue against it as strongly and honestly as you can. Say openly that you are playing this role.`);
   let user;
-  const ctx = followCtx(rec);
+  const ctx = repoIntro(rec, seat, n, compact) + followCtx(rec);
   if (n === 1) {
     user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk. Finish with "Key premises:".`;
   } else {
@@ -735,9 +737,12 @@ function followCtx(rec) {
 }
 function buildContext(parent) {
   if (parent.kind === 'validate') return validateContext(parent);
+  return debateBrief(parent);
+}
+function debateBrief(parent) {
   const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
   let c = '';
-  if (parent.context) c += cut(parent.context, 1500) + '\n\n';
+  if (parent.context && !parent.repoData) c += cut(parent.context, 1500) + '\n\n';
   c += `Earlier question:\n"""\n${parent.question}\n"""\n`;
   if (parent.summary?.status === 'done' && parent.summary.text) c += `\nThe moderator's verdict on it:\n${cut(parent.summary.text, 2500)}\n`;
   const last = parent.feed[parent.feed.length - 1];
@@ -755,7 +760,8 @@ function moderatorMessages(rec, compact = false) {
   const devil = rec.devil && devilSeat ? `\n\nNote: ${devilSeat.label} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made. Seats are anonymous (Seat A–D): refer to them by seat. Judge arguments on evidence and reasoning, not on how confident or long they are. ' + dateNote();
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
-  const user = followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${self}${devil}${fc}\n\n` +
+  const code = rec.repoData ? `The debate was about the GitHub repository ${rec.repoData.repo}; the seats saw its code. What you need of it:\n\n${repoText(rec.repoData, compact ? 2500 : 8000)}\n---\n\n` : '';
+  const user = code + followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${self}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
@@ -826,6 +832,7 @@ async function startDebate() {
     seats: picked, devilIdx: picked[picked.length - 1].idx,
     moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Moderator', color: MOD_COLOR } : null,
     notices: plan.notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running',
+    repoData: S.repoPick || null,
   };
   S.draft = '';
   S.current = rec;
@@ -863,7 +870,7 @@ async function startFollowUp(parent) {
   if (!mod || makers.has(mod.maker)) mod = moderatorRank(exclude, makers)[0] || mod || rankModels()[0];
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
-    parentId: parent.id, parentQuestion: parent.question, context: buildContext(parent),
+    parentId: parent.id, parentQuestion: parent.question, context: parent.repoData ? debateBrief(parent) : buildContext(parent), repoData: parent.repoData || null,
     rounds: parent.rounds, words: parent.words || LENGTHS[S.settings.length] || 250,
     devil: parent.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: S.settings.compact,
     seats, devilIdx: seats[seats.length - 1].idx,
@@ -904,7 +911,7 @@ async function runDebate(rec) {
           note: `${seat.label} repeated its previous reply almost word for word, so it was asked to answer the new points instead.`,
           prompt: 'IMPORTANT: your reply repeated your previous one almost word for word. Do not repeat yourself. Respond specifically to what the other seats said in the most recent round, and update your position if their arguments warrant it.',
         } : null : null;
-        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, turn.compact ? priorShort : prior), n, { validate });
+        return runTurn(rec, seat, turn, () => seatMessages(rec, seat, n, turn.compact ? priorShort : prior, turn.compact), n, { validate });
       });
       render();
       await Promise.all(jobs);
@@ -1263,13 +1270,20 @@ function buildSys(rec, seat) {
     red ? '- SPECIAL ROLE: you are the red team. Hunt for what would break: missing steps, wrong or outdated commands, hidden costs, security holes, things a beginner would get stuck on. Fix them in your version and list them under CHANGES.' : '',
   ].filter(Boolean).join('\n');
 }
-function buildIntro(rec, compact) {
-  const ctx = rec.context && !compact ? `Background: this builds on an earlier MAGI ${rec.fromValidate ? 'review of a live page' : 'debate'}.\n\n${rec.context}\n\n---\n\n` : '';
-  return ctx + `TASK:\n"""\n${rec.question}\n"""\n\n`;
+function buildIntro(rec, compact, seat, role = 'write') {
+  const ctx = rec.context && !compact ? `${rec.parentId ? `Background: this builds on an earlier MAGI ${rec.fromValidate ? 'review of a live page' : 'debate'}.` : 'Background: the project as it is now.'}\n\n${rec.context}\n\n---\n\n` : '';
+  // The repository's code, sized to this model's free limit (writers need the most; reviewers and the editor mainly need the draft).
+  let code = '';
+  if (rec.repoData) {
+    const small = ['groq', 'cerebras'].includes(seat?.provider), big = seat?.provider === 'google';
+    const budget = compact ? 2500 : role === 'write' ? (small ? 12000 : big ? 60000 : 30000) : (small ? 5000 : big ? 30000 : 12000);
+    code = `THE CURRENT FILES in ${rec.repoData.repo} (branch ${rec.repoData.branch}). Change these files rather than starting over. Output every file you change complete (File: path, then the code block); files you don't change stay as they are.\n\n${repoText(rec.repoData, budget)}\n---\n\n`;
+  }
+  return code + ctx + `TASK:\n"""\n${rec.question}\n"""\n\n`;
 }
 function buildMessages(rec, seat, compact) {
   const doc = currentDoc(rec);
-  let user = buildIntro(rec, compact);
+  let user = buildIntro(rec, compact, seat);
   if (!doc) {
     user += 'You write the first draft. Reply in exactly this format:\nCHANGES:\n- First draft.\n===DOCUMENT===\n(the complete document in Markdown)';
   } else {
@@ -1283,7 +1297,7 @@ function buildMessages(rec, seat, compact) {
   return [{ role: 'system', content: buildSys(rec, seat) }, { role: 'user', content: user }];
 }
 function reviewMessages(rec, seat, compact) {
-  const user = buildIntro(rec, compact) + `FINAL DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
+  const user = buildIntro(rec, compact, seat, 'review') + `FINAL DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
     'Final review. Do NOT rewrite it. Review it as if you had to follow it tomorrow. Reply in Markdown, under 300 words:\n' +
     '## Blockers\n(anything that would make it fail, each with the exact fix; or "None")\n' +
     '## Fixes\n(smaller mistakes, missing steps, outdated facts, each with the exact fix; or "None")\n' +
@@ -1296,7 +1310,7 @@ function editorMessages(rec, compact) {
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK of the draft (trust it over the draft):\n${rec.factcheck.text}` : '';
   const sys = `You are the editor. You did not write the drafts. ${dateNote()} Produce the final, clean version of the team's document. ` +
     'Keep its format: numbered steps, headings, no tables, and "File: `path`" on the line before each file\'s code block.';
-  const user = buildIntro(rec, compact) + `LATEST DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
+  const user = buildIntro(rec, compact, rec.moderator, 'review') + `LATEST DRAFT (${currentAuthor(rec)}):\n<<<\n${currentDoc(rec)}\n>>>\n\n` +
     (reviews ? `THE TEAM'S REVIEWS:\n\n${reviews}` : '(No reviews were written.)') + fc + '\n\n' +
     'Instructions: apply every blocker fix, and every other fix that is clearly correct, raised by 2 or more reviewers, or confirmed by the fact-check. ' +
     'Correct anything the fact-check proved wrong. Do not add untested extras. Do not mention seats or reviewers inside the document. ' +
@@ -1329,12 +1343,12 @@ async function startBuild(parent) {
   }
   const rec = {
     id: uid(), createdAt: Date.now(), kind: 'build', question: q,
-    parentId: parent?.id || null, parentQuestion: parent?.question || '', context: parent ? buildContext(parent) : '',
+    parentId: parent?.id || null, parentQuestion: parent?.question || '', context: parent ? buildContext(parent) : '', repoData: parent ? parent.repoData || null : S.repoPick || null,
     rounds: parent ? parent.rounds : S.settings.rounds, length: S.settings.length,
     devil: S.settings.devil && seats.length >= 3, autoReplace: S.settings.autoReplace, factCheck: S.settings.factCheck, diverse: S.settings.diverse, compact: false,
     seats, moderator: mod ? { ...seatFromModel(mod, 0), idx: 'M', label: 'Editor', color: MOD_COLOR } : null,
     notices, rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', version: 0, checks: {},
-    fromValidate: parent?.kind === 'validate', targetRepo: parent?.repo || parent?.targetRepo || null,
+    fromValidate: parent?.kind === 'validate', targetRepo: parent?.repo || parent?.targetRepo || parent?.repoData?.repo || (!parent && S.repoPick?.repo) || null,
   };
   rec.order = buildOrder(rec, parent);
   rec.devilIdx = rec.devil ? rec.order[Math.min(1, rec.order.length - 1)] : null;
@@ -3364,6 +3378,104 @@ function picturesHTML(rec) {
     ${!running && assets.length ? '<div class="row"><button class="btn sm" data-act="bPicsAgain">🎨 Draw them again</button><button class="btn sm danger" data-act="bPicsClear">Remove pictures</button></div>' : ''}</section>`;
 }
 
+// ---------------------------------------------------------------- a repository at the table (📂)
+// Debates and builds can be about one of your GitHub repositories: MAGI loads its most important files and each seat
+// sees as much of the code as its free limit allows. Builds then change the real files and send them back.
+const REPO_SKIP = /(^|\/)(node_modules|dist|build|out|vendor|coverage|\.git|\.next|\.cache|__pycache__|venv|\.venv)\//i;
+const REPO_TEXT = /\.(html?|css|scss|m?js|cjs|ts|tsx|jsx|vue|svelte|json|md|txt|ya?ml|toml|py|rb|php|go|rs|java|kt|swift|c|h|cpp|cs|sh|sql|xml|svg|ini|cfg|conf|webmanifest)$|(^|\/)(Dockerfile|Makefile|CNAME|\.gitignore)$/i;
+const REPO_NOISE = /(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|\.min\.(js|css)|\.map)$/i;
+function repoRank(path, size) {
+  const depth = path.split('/').length - 1, name = path.split('/').pop().toLowerCase();
+  let r = 4;
+  if (/^readme(\.md)?$/i.test(path)) r = 0;
+  else if (depth === 0 && /^(package\.json|manifest\.json|wrangler\.toml|pyproject\.toml|requirements\.txt|cargo\.toml|go\.mod|index\.html)$/.test(name)) r = 1;
+  else if (depth === 0 && /\.(m?js|ts|py|css|html?)$/.test(name)) r = 2;
+  else if (/^(src|app|lib|pages|components|api|server|relay)\//i.test(path)) r = 3;
+  if (/(^|\/)(tests?|__tests__|spec|e2e)\/|\.(test|spec)\./i.test(path)) r = 6;
+  if (/\.md$/i.test(path) && r > 0) r = 5;
+  return r * 1e7 + depth * 1e6 + Math.min(size || 0, 999999);
+}
+async function loadRepo(full) {
+  const [o, r] = full.split('/');
+  const info = await gh(`/repos/${o}/${r}`);
+  const branch = info.default_branch || 'main';
+  const tree = (await gh(`/repos/${o}/${r}/git/trees/${encodeURIComponent(branch)}?recursive=1`)).tree || [];
+  const blobs = tree.filter(x => x.type === 'blob' && !REPO_SKIP.test(x.path));
+  const pick = blobs.filter(x => REPO_TEXT.test(x.path) && !REPO_NOISE.test(x.path) && (x.size || 0) < 250000)
+    .sort((a, b) => repoRank(a.path, a.size) - repoRank(b.path, b.size)).slice(0, 40);
+  const files = [];
+  for (let i = 0; i < pick.length; i += 6) {
+    await Promise.all(pick.slice(i, i + 6).map(async b => {
+      try {
+        const j = await gh(`/repos/${o}/${r}/git/blobs/${b.sha}`);
+        const text = new TextDecoder().decode(Uint8Array.from(atob(String(j.content || '').replace(/\s/g, '')), ch => ch.charCodeAt(0)));
+        files.push({ path: b.path, text });
+      } catch {}
+    }));
+  }
+  files.sort((a, b) => repoRank(a.path, a.text.length) - repoRank(b.path, b.text.length));
+  return { repo: info.full_name || full, branch, private: !!info.private, paths: blobs.map(x => x.path), files, at: Date.now() };
+}
+/** The repository as text, within a character budget: the file list, then the most important files (long ones cut). */
+function repoText(rd, budget) {
+  if (!rd) return '';
+  const list = rd.paths.slice(0, budget < 20000 ? 80 : 300);
+  let out = `Repository ${rd.repo} (branch ${rd.branch}, ${rd.paths.length} files).\nFile list:\n${list.join('\n')}${rd.paths.length > list.length ? `\n… and ${rd.paths.length - list.length} more` : ''}\n\n`;
+  let left = budget - out.length;
+  const skipped = [];
+  for (const f of rd.files) {
+    const ext = (f.path.match(/\.(\w+)$/) || [])[1] || '';
+    const head = `File: \`${f.path}\`\n\`\`\`${ext}\n`, tail = '\n```\n\n';
+    if (left < 1500) { skipped.push(f.path); continue; }
+    const room = left - head.length - tail.length - 60;
+    const text = f.text.length > room ? f.text.slice(0, Math.max(0, room)) + `\n… (cut: ${f.path} is ${Math.round(f.text.length / 1000)}k characters; only the start is shown)` : f.text;
+    out += head + text + tail; left -= head.length + text.length + tail.length;
+  }
+  if (skipped.length) out += `Not shown (no room in this model's free limit): ${skipped.join(', ')}\n`;
+  return out;
+}
+/** How much code a seat gets: free limits differ a lot by provider. */
+function repoBudget(seat, n, compact) {
+  if (compact) return 2500;
+  const big = { google: 150000, openrouter: 40000, github: 24000, mistral: 40000 }[seat.provider] ?? 30000;
+  const small = { groq: 12000, cerebras: 12000 }[seat.provider];
+  const b = small || big;
+  return n > 1 ? Math.min(b, 16000) : b; // later rounds carry the transcript too
+}
+function repoIntro(rec, seat, n, compact) {
+  if (!rec.repoData) return '';
+  return `THE CODE: this question is about the GitHub repository ${rec.repoData.repo}. Here is what this model's free limit allows you to see of it. Refer to files by path, quote the lines you mean, and suggest concrete changes; do not guess about files you cannot see.\n\n${repoText(rec.repoData, repoBudget(seat, n, compact))}\n---\n\n`;
+}
+function repoChipHTML() {
+  const rd = S.repoPick;
+  if (S.repoLoading) return `<div class="repochip"><span class="pulse"></span> Loading ${esc(S.repoLoading)}…</div>`;
+  if (!rd) return `<button class="btn sm" data-act="repoPick">📂 About one of my repositories…</button>`;
+  const kb = Math.round(rd.files.reduce((n, f) => n + f.text.length, 0) / 1000);
+  return `<div class="repochip">📂 <b>${esc(rd.repo)}</b> <span class="small muted">${rd.files.length} of ${rd.paths.length} files loaded · ${kb}k characters</span>
+    <button class="btn sm" data-act="repoPick">Change</button><button class="btn sm" data-act="repoClear">×</button></div>`;
+}
+async function repoPickModal() {
+  if (!S.settings.ghToken) { toast('First add a GitHub token in Settings → Send builds to GitHub', 5000); return switchTab('settings'); }
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>📂 Which repository?</h3><p class="small muted" style="margin-top:0">MAGI reads its files with your GitHub token. They're sent to the AI models in the debate, so avoid repositories with secrets in them.</p><div id="repoList" class="stack"><p class="muted">Loading your repositories…</p></div><button class="btn block" data-r="close" style="margin-top:10px">Cancel</button></div>`;
+  el.classList.remove('hidden');
+  el.onclick = async e => {
+    const b = e.target.closest('[data-r]');
+    if (!b && e.target !== el) return;
+    const v = b ? b.dataset.r : 'close';
+    el.classList.add('hidden');
+    if (v === 'close') return;
+    S.repoLoading = v; render();
+    try { S.repoPick = await loadRepo(v); toast(`${S.repoPick.files.length} files loaded from ${S.repoPick.repo}`); }
+    catch (er) { toast('Could not read the repository: ' + ghExplain(er, 'files'), 7000); }
+    S.repoLoading = null; render();
+  };
+  try {
+    const list = await gh('/user/repos?per_page=100&sort=pushed');
+    $('#repoList').innerHTML = list.length ? list.map(r => `<button class="btn block" data-r="${esc(r.full_name)}" style="text-align:left">${esc(r.full_name)}${r.private ? ' 🔒' : ''}</button>`).join('') : '<p class="muted">No repositories found for this token.</p>';
+  } catch (er) { $('#repoList').innerHTML = `<p class="err">${esc(ghExplain(er, 'files'))}</p>`; }
+}
+
 // ---------------------------------------------------------------- failure prompt (modal)
 let modalChain = Promise.resolve();
 function askUser(rec, target, where, f) {
@@ -3508,7 +3620,8 @@ function setupHTML() {
     ${val ? validateSetupHTML() : cre ? createSetupHTML() : `<div class="card">${build
       ? `<textarea id="question" placeholder="Describe your idea and what the team should produce…&#10;e.g. A website for my bakery with online pre-orders. Write a step-by-step build and deployment guide."></textarea>${buildPresetsHTML('question')}
          <p class="small muted" style="margin:8px 0 0">The first seat writes a draft, each seat after it rewrites and improves the whole document, then everyone reviews it and the editor writes the final version.</p>`
-      : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}</div>`}
+      : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}
+      <div style="margin-top:10px">${repoChipHTML()}</div></div>`}
     <h2>${val || cre ? 'The panel' : 'At the table'}</h2><div class="card">`;
   if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
   for (let i = 0; i < 4; i++) {
@@ -3579,6 +3692,7 @@ function debateHTML(rec) {
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · ${rec.rounds} round${rec.rounds > 1 ? 's' : ''}${rec.autoReplace ? ' · auto-replace on' : ''}${rec.devil ? " · devil's advocate" : ''}</div>
     ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ Follow-up to: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q">${esc(rec.question)}</div>
+    ${rec.repoData ? `<div class="small" style="margin:6px 0">📂 <a href="https://github.com/${esc(rec.repoData.repo)}" target="_blank" rel="noopener">${esc(rec.repoData.repo)}</a> <span class="muted">· ${rec.repoData.files.length} files read</span></div>` : ''}
     <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
@@ -4008,6 +4122,8 @@ document.addEventListener('click', async e => {
   if (act === 'imgAgain') return anotherVersion(cur);
   if (act === 'captions') return captionModal(cur);
   if (act === 'personaNew') return personaModal();
+  if (act === 'repoPick') return repoPickModal();
+  if (act === 'repoClear') { S.repoPick = null; return render(); }
   if (act === 'personaEdit') { const p = personaById(S.cPersona); if (p) personaModal({ ...p, refs: [...p.refs], isNew: false }); return; }
   if (act === 'bPics') return makePictures(cur);
   if (act === 'bPicsAgain') return makePictures(cur, true);
