@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.29';
+const APP_VERSION = '1.30';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1730,6 +1730,22 @@ async function sendToGitHub(rec, o, log) {
       body: `Built by the MAGI team.\n\n**Task:** ${rec.question}\n\n${rec.finalNotes || ''}\n\nReview the files, then tap **Merge pull request**.`,
     } }));
     result.url = pr.html_url; result.pr = pr.number;
+    if (o.autoMerge) {
+      // Merge it straight away: the site updates without stopping, and the pull request keeps GitHub's Revert button as an undo.
+      try {
+        await step(`Merge pull request #${pr.number}`, 'pr', async () => {
+          for (let i = 0; ; i++) { // GitHub needs a moment to work out whether a new pull request can be merged
+            try { return await gh(`${R}/pulls/${pr.number}/merge`, { method: 'PUT', body: { merge_method: 'squash', commit_title: `${msg} (#${pr.number})` } }); }
+            catch (e) { if (i < 4 && (e.status === 405 || e.status === 409)) { await new Promise(r => setTimeout(r, 1500)); continue; } throw e; }
+          }
+        });
+        result.merged = true;
+        gh(`${R}/git/refs/heads/${branch}`, { method: 'DELETE' }).catch(() => {}); // tidy up the temporary branch
+      } catch (e) {
+        if (!e.done) throw e;
+        log('ℹ The pull request is still open: merge it on GitHub (open it below → Merge pull request).');
+      }
+    }
   } else {
     await step(`Add it to ${base}`, 'files', () => gh(`${R}/git/refs/heads/${base}`, { method: 'PATCH', body: { sha: commit.sha } }));
     result.url = `https://github.com/${owner}/${repo}/commit/${commit.sha}`;
@@ -1738,7 +1754,7 @@ async function sendToGitHub(rec, o, log) {
     try {
       await step('Turn on GitHub Pages', 'pages', () => gh(`${R}/pages`, { method: 'POST', body: { source: { branch: base, path: '/' } } }).catch(e => { if (e.status === 409) return null; throw e; }));
       result.site = `https://${owner.toLowerCase()}.github.io/${repo}/`;
-      log(result.pr ? `ℹ The site goes live after you merge the pull request: ${result.site}` : `ℹ The site goes live in a few minutes: ${result.site}`);
+      log(result.pr && !result.merged ? `ℹ The site goes live after you merge the pull request: ${result.site}` : `ℹ The site goes live in a few minutes: ${result.site}`);
     } catch (e) { if (!e.done) throw e; } // keep going: the files are already there
   }
   if (o.issues) {
@@ -1762,7 +1778,7 @@ function ghSendModal(rec) {
     <div class="stack">
       <label class="small muted">Repository<select id="ghRepo"><option value="">Loading your repositories…</option><option value="__new">+ Create a new repository</option></select></label>
       <label class="small muted" id="ghNewWrap" style="display:none">New repository name<input type="text" id="ghNew" value="${esc(slug(rec.question).slice(0, 40))}" autocapitalize="off" spellcheck="false"></label>
-      <div class="seg" id="ghModeSeg"><button data-ghmode="pr" class="on">Pull request</button><button data-ghmode="main">Straight to main</button></div>
+      <div class="seg" id="ghModeSeg">${[['pr', 'Pull request'], ['auto', 'Auto-merge'], ['main', 'Straight to main']].map(([k, l]) => `<button data-ghmode="${k}" class="${(S.settings.ghMode || 'pr') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
       <label class="toggle"><div><div class="t">Turn on GitHub Pages</div><div class="d">Publishes the site at your-name.github.io/repo. Free for public repositories.</div></div><span class="switch"><input type="checkbox" id="ghPages"${hasSite ? ' checked' : ''}><span></span></span></label>
       <label class="toggle"><div><div class="t">Checklist issue</div><div class="d">Adds an issue with the guide's steps as tick boxes.</div></div><span class="switch"><input type="checkbox" id="ghIssues"><span></span></span></label>
       <label class="toggle" id="ghPublicWrap" style="display:none"><div><div class="t">Public repository</div><div class="d">Needed for free GitHub Pages. Anyone can see the files.</div></div><span class="switch"><input type="checkbox" id="ghPublic"${hasSite ? ' checked' : ''}><span></span></span></label>
@@ -1772,7 +1788,12 @@ function ghSendModal(rec) {
     </div>
     <p class="small muted" id="ghHint">A pull request lets you look over the files on GitHub before they go live. Files with the same name in the repository are replaced.</p></div>`;
   el.classList.remove('hidden');
-  let mode = 'pr', busy = false;
+  let mode = S.settings.ghMode || 'pr', busy = false;
+  const HINT = {
+    pr: 'A pull request lets you look over the changes on GitHub, then tap Merge. Nothing goes live until you do.',
+    auto: 'Opens a pull request and merges it straight away: the site updates without stopping, and GitHub keeps a Revert button on the pull request to undo it.',
+    main: 'Puts the files straight onto the main branch. Fastest, but there is no pull request to look back at or revert.',
+  };
   const sel = $('#ghRepo');
   const sync = () => {
     const isNew = sel.value === '__new';
@@ -1781,7 +1802,7 @@ function ghSendModal(rec) {
     $('#ghModeSeg').style.display = isNew ? 'none' : '';
     $('#ghHint').textContent = isNew
       ? 'A new repository gets the files straight away (there is nothing to review against). Creating repositories needs the token\'s Administration permission.'
-      : 'A pull request lets you look over the files on GitHub before they go live. Files with the same name in the repository are replaced.';
+      : HINT[mode] + ' Files with the same name in the repository are replaced.';
   };
   ghRepos().then(list => {
     if (!$('#ghRepo')) return;
@@ -1793,12 +1814,12 @@ function ghSendModal(rec) {
   sel.onchange = sync;
   el.onclick = async e => {
     const m = e.target.closest('[data-ghmode]');
-    if (m) { mode = m.dataset.ghmode; document.querySelectorAll('[data-ghmode]').forEach(b => b.classList.toggle('on', b === m)); return; }
+    if (m) { mode = m.dataset.ghmode; S.settings.ghMode = mode; saveSettings(); document.querySelectorAll('[data-ghmode]').forEach(b => b.classList.toggle('on', b === m)); sync(); return; }
     const b = e.target.closest('[data-gh]'); if (!b) return;
     if (b.dataset.gh === 'close') { if (!busy) { el.classList.add('hidden'); el.innerHTML = ''; render(); } return; }
     if (busy) return;
     const isNew = sel.value === '__new';
-    const o = { repo: isNew ? null : sel.value, newName: isNew ? $('#ghNew').value.trim().replace(/[^\w.-]+/g, '-') : null, pr: mode === 'pr', pages: $('#ghPages').checked, issues: $('#ghIssues').checked, public: $('#ghPublic').checked };
+    const o = { repo: isNew ? null : sel.value, newName: isNew ? $('#ghNew').value.trim().replace(/[^\w.-]+/g, '-') : null, pr: mode !== 'main', autoMerge: mode === 'auto', pages: $('#ghPages').checked, issues: $('#ghIssues').checked, public: $('#ghPublic').checked };
     if (isNew && !o.newName) return toast('Give the repository a name');
     if (!isNew && !o.repo) return toast('Pick a repository');
     busy = true; b.disabled = true; b.textContent = 'Sending…';
@@ -1811,7 +1832,7 @@ function ghSendModal(rec) {
     try {
       const r = await sendToGitHub(rec, o, log);
       (rec.sent = rec.sent || []).push(r); DB.put(rec).catch(() => {});
-      out.insertAdjacentHTML('beforeend', `<div class="ok" style="margin-top:8px"><b>Done.</b> <a href="${esc(r.url)}" target="_blank" rel="noopener">${r.pr ? `Open pull request #${r.pr}` : 'Open on GitHub'} ↗</a>${r.site ? ` · <a href="${esc(r.site)}" target="_blank" rel="noopener">Site ↗</a>` : ''}${r.issue ? ` · <a href="${esc(r.issue)}" target="_blank" rel="noopener">Checklist ↗</a>` : ''}</div>`);
+      out.insertAdjacentHTML('beforeend', `<div class="ok" style="margin-top:8px"><b>Done.</b> <a href="${esc(r.url)}" target="_blank" rel="noopener">${r.pr ? `${r.merged ? 'Merged' : 'Open'} pull request #${r.pr}` : 'Open on GitHub'} ↗</a>${r.site ? ` · <a href="${esc(r.site)}" target="_blank" rel="noopener">Site ↗</a>` : ''}${r.issue ? ` · <a href="${esc(r.issue)}" target="_blank" rel="noopener">Checklist ↗</a>` : ''}</div>`);
       b.textContent = 'Sent ✓';
     } catch (er) {
       if (!er.done) log('✗ ' + ghExplain(er, 'files'));
