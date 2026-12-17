@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.19';
+const APP_VERSION = '1.20';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -376,7 +376,9 @@ function bench(r, f) {
   S.catalog.bad[r] = { until: Date.now() + ms, why: f.label, detail: f.detail };
   saveCatalog();
 }
-const availableModels = () => allModels().filter(m => !benched(ref(m)));
+// Specialist models that can't hold a normal conversation (tool-call only, embeddings, safety filters…).
+const NOT_CHAT = /tool.?call|function.?call|embed|rerank|guard|moderation|\bocr\b|tts|whisper|transcri|speech|image-gen/i;
+const availableModels = () => allModels().filter(m => !benched(ref(m)) && !NOT_CHAT.test(m.id + ' ' + (m.name || '')));
 const findModel = r => availableModels().find(m => ref(m) === r) || null;
 
 /** Rank models: avoid makers already seated, spread load across providers, then best score. */
@@ -387,6 +389,15 @@ function rankModels({ exclude = new Set(), makers = new Set(), providers = {} } 
     (b.score - a.score));
 }
 
+/** The moderator should be a strong, well-known model: prefer score ≥ 80, ideally from a company not at the table. */
+function moderatorRank(exclude = new Set(), makers = new Set(), failed = new Set()) {
+  const all = availableModels().filter(m => !failed.has(ref(m))).sort((a, b) => b.score - a.score);
+  const free = all.filter(m => !exclude.has(ref(m)));
+  const strong = free.filter(m => m.score >= 80);
+  // Order: strong & unused (other company first) → a strong model that also sits at the table → anything else.
+  const seatedStrong = all.filter(m => exclude.has(ref(m)) && m.score >= 80);
+  return [...strong.filter(m => !makers.has(m.maker)), ...strong.filter(m => makers.has(m.maker)), ...seatedStrong, ...free.filter(m => m.score < 80)];
+}
 /** Decide who sits at the table. Pinned models are checked to still be free & listed. */
 function planTable() {
   const notices = [], seats = [null, null, null, null];
@@ -413,7 +424,7 @@ function planTable() {
     moderator = findModel(S.settings.moderator);
     if (!moderator) notices.push(`Moderator: ${refName(S.settings.moderator)} is no longer available, so another was picked automatically.`);
   }
-  if (!moderator) moderator = rankModels({ exclude, makers })[0] || rankModels()[0] || null;
+  if (!moderator) moderator = moderatorRank(exclude, makers)[0] || rankModels()[0] || null;
   return { seats, moderator, notices };
 }
 
@@ -423,7 +434,7 @@ function thinkParams(target, opts, body) {
   if (!opts.lowThinking || S.noThink.has(ref(target))) return body;
   if (target.provider === 'groq' && /gpt-oss/.test(target.id)) body.reasoning_effort = 'low';
   else if (target.provider === 'groq' && /qwen3/.test(target.id)) body.reasoning_effort = 'none';
-  else if (target.provider === 'openrouter') body.reasoning = { effort: 'low', exclude: true };
+  else if (target.provider === 'openrouter') body.reasoning = { effort: 'low' }; // thinking still streams, so the stall timer sees progress
   return body;
 }
 // Mistral's free plan allows about 1 request per second, so space its calls out.
@@ -502,8 +513,15 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
   const ctrl = new AbortController();
   const onAbort = () => ctrl.abort();
   runSignal?.addEventListener('abort', onAbort);
-  let idle, timedOut = false;
-  const bump = () => { clearTimeout(idle); idle = setTimeout(() => { timedOut = true; ctrl.abort(); }, 120000); };
+  // Give up if no words (or visible thinking) arrive for 90s, or the whole reply takes over 5 minutes.
+  // Keep-alive pings like OpenRouter's ": PROCESSING" don't count as progress.
+  let idle, timedOut = '', reader = null;
+  const startedAt = Date.now();
+  const bump = () => {
+    clearTimeout(idle);
+    const left = Math.min(90000, 300000 - (Date.now() - startedAt));
+    idle = setTimeout(() => { timedOut = left < 90000 ? 'Took longer than 5 minutes' : 'No response for 90 seconds'; ctrl.abort(); reader?.cancel().catch(() => {}); }, Math.max(left, 1000));
+  };
   return (async () => {
     if (!key && !P.custom) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
     await paced(target.provider);
@@ -520,13 +538,12 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
       let j = null; try { j = await res.json(); } catch {}
       throw apiError(res.status, j, `${res.status} ${res.statusText}`);
     }
-    const reader = res.body.getReader();
+    reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '', full = '';
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      bump();
       buf += dec.decode(value, { stream: true });
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
@@ -537,13 +554,16 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
         let j; try { j = JSON.parse(data); } catch { continue; }
         if (Array.isArray(j)) j = j[0];
         if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
-        const d = j.choices?.[0]?.delta?.content;
-        if (d) { full += d; onDelta(d); }
+        const delta = j.choices?.[0]?.delta || {};
+        const d = delta.content;
+        if (d) { full += d; onDelta(d); bump(); }
+        else if (delta.reasoning || delta.reasoning_content) bump(); // still thinking: that counts as progress
       }
     }
+    if (timedOut) throw new Error(timedOut);
     return full;
   })().catch(e => {
-    if (timedOut) { const t = new Error('No response for 2 minutes'); t.kind = 'timeout'; throw t; }
+    if (timedOut) { const t = new Error(timedOut); t.kind = 'timeout'; throw t; }
     throw e;
   }).finally(() => { clearTimeout(idle); runSignal?.removeEventListener('abort', onAbort); });
 }
@@ -559,6 +579,7 @@ function classify(e) {
   else if (/limit:\s*0\b|free.?tier.*not|not available.*free|no longer available to new users/i.test(msg)) type = 'notfree';
   else if (st === 429 || st === 402 || st === 413 || /rate.?limit|quota|exhaust|too many requests|limit exceeded|insufficient credits/i.test(msg)) type = 'limit';
   else if (st === 401 || st === 403) type = 'auth';
+  else if (/non-empty 'tools'|tools? (array|choice)|only respond with a tool|does not support (chat|text)/i.test(msg)) type = 'unavailable';
   else if (st === 404 || (st === 400 && /model/i.test(msg) && /(not|invalid|unknown|exist|support|decommission|deprecat)/i.test(msg))) type = 'unavailable';
   else if (e instanceof TypeError || /network|load failed|failed to fetch/i.test(msg)) type = 'network';
   const labels = {
@@ -690,7 +711,7 @@ function candidatesFor(rec, target) {
   }
   if (target.idx !== 'M' && rec.moderator) exclude.add(rec.moderator.ref);
   exclude.add(target.ref);
-  const list = rankModels({ exclude, makers, providers }).filter(m => !badProv.has(m.provider));
+  const list = (target.idx === 'M' ? moderatorRank(exclude, makers, new Set([...rec.failedRefs, target.ref])) : rankModels({ exclude, makers, providers })).filter(m => !badProv.has(m.provider));
   // Last resort: let the moderator's model also take a seat.
   if (target.idx !== 'M' && rec.moderator && !rec.failedRefs.includes(rec.moderator.ref) && !list.some(m => !makers.has(m.maker))) {
     const mod = findModel(rec.moderator.ref);
