@@ -59,8 +59,8 @@ Pasting into Cloudflare's code editor is hard on an iPhone. Instead, connect the
 
 1. Open your `magi-relay` Worker → **Settings** → **Builds** → **Connect**.
 2. Pick **GitHub**, sign in, and allow Cloudflare to access your `magi` repository.
-3. Repository: `magi`, branch: `main`. **Root directory: `relay`**. Leave the build command empty and the deploy command as `npx wrangler deploy`.
-4. Optional: under **Build watch paths**, set Include to `relay/*` so only relay changes trigger a deploy.
+3. Repository: `magi`, branch: `main`. Leave the root directory empty (or set it to `relay`; both work). Leave the build command empty and the deploy command as `npx wrangler deploy`.
+4. Optional: under **Build watch paths**, set Include to `relay/*` and `wrangler.toml` so only relay changes trigger a deploy.
 5. Save. Cloudflare deploys within a minute or two (see **Deployments**). Your address and your `CF_ACCOUNT_ID` / `CF_API_TOKEN` settings stay as they are.
 
 Your Worker must be called exactly `magi-relay` (the name in `relay/wrangler.toml`), or the build fails with a name error.

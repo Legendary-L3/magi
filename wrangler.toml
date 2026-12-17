@@ -1,0 +1,11 @@
+# Cloudflare settings for the MAGI relay (not the app). Lets Cloudflare deploy relay/worker.js straight from this
+# repository: Workers & Pages → magi-relay → Settings → Builds → Connect. The name must match your Worker's name.
+name = "magi-relay"
+main = "relay/worker.js"
+compatibility_date = "2025-06-01"
+# Keep the variables you set in the dashboard (CF_ACCOUNT_ID); secrets such as CF_API_TOKEN are always kept.
+keep_vars = true
+
+# Cloudflare's free image models, for 🎨 Create (guide step 6).
+[ai]
+binding = "AI"
