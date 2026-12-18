@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.36';
+const APP_VERSION = '1.37';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -643,11 +643,17 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
   }).finally(() => { clearTimeout(idle); runSignal?.removeEventListener('abort', onAbort); });
 }
 
+/** A short reply that only declines ("I'm sorry, but I can't help with that") is a refusal, not an answer. */
+function isRefusal(t) {
+  return t.length < 600 && /^\W*(I['’]m sorry|I am sorry|Sorry|I can(?:no|['’])t|I cannot|I won['’]t|I will not|I['’]m (?:not able|unable)|I am (?:not able|unable)|As an AI|Unfortunately,? I (?:can|am))/i.test(t)
+    && /(can(?:no|['’])t|cannot|unable|not able|won['’]t|will not|not (?:allowed|permitted|appropriate|comfortable))/i.test(t);
+}
 function classify(e) {
   const st = e.status || 0, msg = String(e.message || e);
   let type = 'error';
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
+  else if (e.kind === 'refused') type = 'refused';
   else if (e.kind === 'filtered' || /content.?filter|content management policy|responsible ai|filtered due to/i.test(msg)) type = 'filtered';
   else if (st === 413 || /request too large|tokens per minute|\bTPM\b|context.?length|maximum context|too many tokens|reduce the length/i.test(msg)) type = 'toolarge';
   else if (st !== 429 && (/subscription|not activated|no active plan/i.test(msg) || ([401, 402, 403].includes(st) && /activate|payment required/i.test(msg)))) type = 'noplan';
@@ -661,7 +667,7 @@ function classify(e) {
   const labels = {
     limit: 'hit its usage limit', toolarge: 'got a request too big for its free limit', busy: 'is overloaded right now (busy servers)',
     noplan: "was refused: this account isn't activated for API use yet", notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
-    network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', filtered: "was blocked by its provider's content filter", error: 'ran into an error',
+    network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', filtered: "was blocked by its provider's content filter", refused: 'refused to answer (most likely because of the topic)', error: 'ran into an error',
   };
   // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
   const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0|86400/i.test(msg));
@@ -1063,6 +1069,7 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       } finally { runSig.removeEventListener('abort', link); S.turnCtrls.delete(turn.id); }
       const clean = stripThink(full);
       if (!clean) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
+      if (isRefusal(clean)) { const e = new Error('Refused: ' + clean.slice(0, 200)); e.kind = 'refused'; throw e; }
       // A reply that misses the brief (e.g. repeats itself word for word) gets one second chance with a clear instruction.
       const why = !turn.nudge && opts.validate?.(clean);
       if (why) { turn.nudge = why.prompt; turn.notes.push(why.note); continue; }
@@ -1110,7 +1117,7 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         // Only well-known models are brought in automatically; obscure ones tend to hang or fail.
         // A provider's content filter (or empty answers from GitHub's) applies to all its models, so look elsewhere.
         const sameFilter = f.type === 'filtered' || (f.type === 'empty' && target.provider === 'github');
-        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target))).filter(m => m.score >= 60 && !(sameFilter && m.provider === target.provider))[0] : null;
+        const cand = autoTries++ < 5 ? autoPick(rec, target, f, sameFilter) : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
       } else {
         d = await askUser(rec, target, where, f);
@@ -1142,9 +1149,21 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
   }
 }
 
+/** The replacement brought in automatically. Order: a well-known model from a company not at the table;
+ *  after a refusal or filter block, an uncensored model if you have one; then a well-known model even from a
+ *  company already seated; then any other model. Only when nothing at all is left does the seat stay empty. */
+function autoPick(rec, target, f, sameFilter) {
+  const base = candidatesFor(rec, target).filter(m => !(sameFilter && m.provider === target.provider));
+  if (!base.length) return null;
+  if (target.idx === 'M') return base[0];
+  const div = diverseOnly(rec, base);
+  const blocked = sameFilter || f.type === 'refused' || f.type === 'filtered';
+  return (blocked && div.find(m => UNFILTERED.test(m.id))) || div.find(m => m.score >= 60)
+    || (blocked && base.find(m => UNFILTERED.test(m.id))) || base.find(m => m.score >= 60) || div[0] || base[0];
+}
 function autoDropReason(rec, target) {
   const all = candidatesFor(rec, target);
-  if (!all.length) return ' (no free replacement available)';
+  if (!all.length) return ' (no other free model is left to try)';
   const pool = rec.diverse === false ? all : all.filter(m => !m.dupOf);
   if (pool.length) return ' (the only free replacements were little-known models that often fail or hang)';
   return ' (the only free replacements were from companies already at the table)';
@@ -3975,7 +3994,8 @@ async function shareDebate(rec) {
   const el = $('#modal');
   el.innerHTML = `<div class="sheet"><h3>Share or manage</h3><div class="stack">
     ${splitAnswer(rec.summary?.text) ? '<button class="btn block primary" data-s="short">Share just the answer…</button>' : ''}
-    <button class="btn block" data-s="share">Share everything as text…</button>
+    <button class="btn block" data-s="share">Share full transcript as text…</button>
+    <button class="btn block" data-s="file">Save full transcript as a file…</button>
     <button class="btn block" data-s="copy">Copy to clipboard</button>
     <button class="btn block danger" data-s="delete">Delete this debate</button>
     <button class="btn block" data-s="close">Cancel</button></div></div>`;
@@ -3987,6 +4007,11 @@ async function shareDebate(rec) {
     if (a === 'short') {
       const short = `${rec.question}\n\n${splitAnswer(rec.summary.text).answer}\n\n(MAGI · ${rec.seats.filter(x => x.status !== 'dropped').length} AI models debated this)`;
       try { await navigator.share({ title: 'MAGI answer', text: short }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(short); toast('Copied to clipboard'); } }
+    } else if (a === 'file') {
+      const name = `magi-${(rec.question || 'debate').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/-+$/, '')}.md`;
+      const file = new File([text], name, { type: 'text/markdown' });
+      if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); } catch {} }
+      else { const l = document.createElement('a'); l.href = URL.createObjectURL(file); l.download = name; document.body.appendChild(l); l.click(); l.remove(); }
     } else if (a === 'share') {
       try { await navigator.share({ title: rec.kind === 'validate' ? 'MAGI report' : 'MAGI debate', text }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(text); toast('Copied to clipboard'); } }
     } else if (a === 'copy') {
