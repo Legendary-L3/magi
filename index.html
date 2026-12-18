@@ -8,6 +8,8 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="MAGI">
+<!-- Only MAGI's own scripts may run, even if an AI reply ever slipped markup through. AI providers and your relay can be any address. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src * data: blob:; media-src 'self' data: blob:; font-src 'self' data:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="description" content="MAGI — free AI models debate your question and deliver a verdict.">
 <title>MAGI</title>
 <link rel="manifest" href="manifest.webmanifest">
