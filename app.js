@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.43';
+const APP_VERSION = '1.44';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -208,6 +208,8 @@ const S = {
   capOpts: null,     // last caption settings
   repoPick: null,    // 📂 the repository the next debate or build is about { repo, branch, paths, files }
   repoLoading: null,
+  aPick: new Set(), aImg: new Set(), aSites: '', aDepth: 'quick', aShowAll: false, // ⚖️ Assess
+  aAreas: new Set(['reasoning', 'coding', 'writing', 'roleplay', 'vision', 'openness']),
   history: [],
   lastHidden: 0,
   modalResolve: null,
@@ -401,7 +403,7 @@ function allModels() {
   const out = [];
   for (const p of Object.keys(PROVIDERS)) if (ready(p)) out.push(...(S.catalog.providers[p]?.models || []));
   out.push(...customModels());
-  return out;
+  return applyLearned(out);
 }
 // Models that recently failed are benched for a while so Auto doesn't keep picking them.
 const BENCH = { busy: 5 * 6e4, notfree: 7 * 864e5, unavailable: 7 * 864e5, limit: 12 * 36e5, error: 36e5, empty: 36e5, timeout: 18e5, network: 9e5 };
@@ -3699,12 +3701,12 @@ function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
   // The New button lives top right, on every screen except the empty start screen.
   const onSetup = S.tab === 'debate' && !S.current;
-  $('#topstatus').innerHTML = (S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating', create: 'creating' }[S.run.rec.kind] || 'debating'}</span>` : '') +
+  $('#topstatus').innerHTML = (S.run ? `<span class="live">● ${{ build: 'building', validate: 'validating', create: 'creating', assess: 'assessing' }[S.run.rec.kind] || 'debating'}</span>` : '') +
     (onSetup ? '' : '<button class="btn sm newtop" data-act="newDebate">＋ New</button>');
   const main = $('#main');
   if (S.tab === 'settings') main.innerHTML = settingsHTML();
   else if (S.tab === 'history') main.innerHTML = historyHTML();
-  else main.innerHTML = S.current ? ({ build: buildHTML, validate: validateHTML, create: createHTML }[S.current.kind] || debateHTML)(S.current) : setupHTML();
+  else main.innerHTML = S.current ? ({ build: buildHTML, validate: validateHTML, create: createHTML, assess: assessHTML }[S.current.kind] || debateHTML)(S.current) : setupHTML();
   decorate();
   const ta = $('#question');
   if (ta) ta.value = S.draft;
@@ -3802,15 +3804,15 @@ function setupHTML() {
       <p class="muted small">To start, add at least one free API key (two or more works best). It takes about 2 minutes per provider, and keys stay on this iPhone.</p>
       <button class="btn primary block" data-act="goSettings">Add free API keys</button></div>`;
   }
-  const build = S.mode === 'build', val = S.mode === 'validate', cre = S.mode === 'create';
-  h += `<div class="seg modes" style="margin:14px 0 4px"><button data-mode="debate" class="${S.mode === 'debate' ? 'on' : ''}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button><button data-mode="validate" class="${val ? 'on' : ''}">🔎 Validate</button><button data-mode="create" class="${cre ? 'on' : ''}">🎨 Create</button></div>
-    <h1>${build ? 'New build' : val ? 'Validate a page' : cre ? 'Create a picture' : 'New debate'}</h1>
-    ${val ? validateSetupHTML() : cre ? createSetupHTML() : `<div class="card">${build
+  const build = S.mode === 'build', val = S.mode === 'validate', cre = S.mode === 'create', asx = S.mode === 'assess';
+  h += `<div class="seg modes" style="margin:14px 0 4px"><button data-mode="debate" class="${S.mode === 'debate' ? 'on' : ''}">◎ Debate</button><button data-mode="build" class="${build ? 'on' : ''}">🛠 Build</button><button data-mode="validate" class="${val ? 'on' : ''}">🔎 Validate</button><button data-mode="create" class="${cre ? 'on' : ''}">🎨 Create</button><button data-mode="assess" class="${asx ? 'on' : ''}">⚖️ Assess</button></div>
+    <h1>${build ? 'New build' : val ? 'Validate a page' : cre ? 'Create a picture' : asx ? 'Assess AIs' : 'New debate'}</h1>
+    ${val ? validateSetupHTML() : cre ? createSetupHTML() : asx ? assessSetupHTML() : `<div class="card">${build
       ? `<textarea id="question" placeholder="Describe your idea and what the team should produce…&#10;e.g. A website for my bakery with online pre-orders. Write a step-by-step build and deployment guide."></textarea>${buildPresetsHTML('question')}
          <p class="small muted" style="margin:8px 0 0">The first seat writes a draft, each seat after it rewrites and improves the whole document, then everyone reviews it and the editor writes the final version.</p>`
       : `<textarea id="question" placeholder="Type a question or scenario…&#10;e.g. Should I lease or buy my next car if I drive 15,000 miles a year?"></textarea>`}
       <div style="margin-top:10px">${repoChipHTML()}</div></div>`}
-    <h2>${val || cre ? 'The panel' : 'At the table'}</h2><div class="card">`;
+    <h2>${asx ? 'The judges' : val || cre ? 'The panel' : 'At the table'}</h2><div class="card">`;
   if (!nModels) h += `<p class="muted small" style="margin:0 0 10px">${keyCount ? 'No free models loaded yet. <button class="btn sm" data-act="refreshModels">Load free models</button>' : 'Add API keys to see available free models.'}</p>`;
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
@@ -3825,7 +3827,7 @@ function setupHTML() {
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
     <h2>Options</h2><div class="card">
-      ${cre ? '' : `<div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : val ? 'Rounds (1 = independent reviews only; 2 or more adds challenge rounds)' : 'Rounds (1 = opening statements only)'}</div>
+      ${cre || asx ? '' : `<div class="small muted" style="margin-bottom:6px">${build ? 'Rounds (rewrite laps = rounds − 1, at least 1; then everyone reviews)' : val ? 'Rounds (1 = independent reviews only; 2 or more adds challenge rounds)' : 'Rounds (1 = opening statements only)'}</div>
       <div class="seg" style="margin-bottom:12px">${[1, 2, 3, 4].map(r => `<button data-rounds="${r}" class="${st.rounds === r ? 'on' : ''}">${r}</button>`).join('')}</div>`}
       <div class="small muted" style="margin-bottom:6px">Reply length</div>
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
@@ -3833,11 +3835,11 @@ function setupHTML() {
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
       ${toggleHTML('tailor', 'Tailor prompts to each model', "Changes only how each model is asked, never what: instructions are repeated after long code, small models get a layout to follow, and each model gets its maker's recommended settings. Every model still gets the same question, code and debate.")}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
-      ${val || cre ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
-      ${val || cre ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
+      ${val || cre || asx ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
+      ${val || cre || asx ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
-    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : cre ? 'createNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : cre ? 'Start creating' : 'Start debate'}</button>
-    <p class="small muted" style="text-align:center">${cre
+    <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : cre ? 'createNew' : asx ? 'assessNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : cre ? 'Start creating' : asx ? 'Start assessment' : 'Start debate'}</button>
+    <p class="small muted" style="text-align:center">${asx ? (c => `About ${c.requests} free requests${c.pics ? ` + ${c.pics} pictures` : ''}`)(assessCost()) : cre
       ? `About ${plan.seats.filter(Boolean).length * 2 + 3} free requests + ${S.cQuality === 'best' ? 5 : 4} pictures`
       : `About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''}`} · keep MAGI open while it runs</p>`;
   return h;
@@ -3955,8 +3957,8 @@ function historyHTML() {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
     const sc = d.kind === 'validate' && overallOf(d);
     const thumb = d.kind === 'create' && d.images?.find(i => i.id === d.pick)?.src;
-    const fu = d.kind === 'create' ? '<span class="badge">create</span>' : d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
-    h += `<div class="hrow"><button class="hitem${thumb ? ' withthumb' : ''}" data-open="${d.id}">${thumb ? `<img class="hthumb" src="${thumb}" alt="">` : ''}<div class="hq">${d.kind === 'create' ? '🎨 ' : d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
+    const fu = d.kind === 'assess' ? '<span class="badge">assess</span>' : d.kind === 'create' ? '<span class="badge">create</span>' : d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
+    h += `<div class="hrow"><button class="hitem${thumb ? ' withthumb' : ''}" data-open="${d.id}">${thumb ? `<img class="hthumb" src="${thumb}" alt="">` : ''}<div class="hq">${d.kind === 'assess' ? '⚖️ ' : d.kind === 'create' ? '🎨 ' : d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
       <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>${S.run?.rec.id === d.id ? '' : `<button class="hdel" data-hdel="${d.id}" aria-label="Delete">🗑</button>`}</div>`;
   }
   h += `<p class="small muted">🗑 deletes one item. Clear all deletes every debate, build, check and picture (your personas are kept).</p>`;
@@ -4132,7 +4134,8 @@ async function switchTab(tab) {
 function debateMarkdown(rec) {
   let out = `# ${rec.question}\n\n_${fmtDate(rec.createdAt)} · MAGI ${rec.kind || 'debate'}_\n\n`;
   if (rec.purpose) out += `${rec.purpose}\n\n`;
-  if (rec.summary?.text) out += `## MAGI ${rec.kind === 'validate' ? 'report' : 'verdict'} (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
+  if (rec.kind === 'assess') out += assessMarkdown(rec);
+  if (rec.summary?.text) out += `## MAGI ${rec.kind === 'validate' || rec.kind === 'assess' ? 'report' : 'verdict'} (${rec.summary.modelName})\n\n${rec.summary.text}\n\n`;
   if (rec.evidence?.checks) out += `## MAGI's automatic checks\n\n${rec.evidence.checks.slice().sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]).map(x => `- ${CHECK_ICON[x.level]} ${x.label}${x.detail ? ': ' + x.detail : ''}`).join('\n')}\n\n`;
   if (rec.factcheck?.status === 'done') {
     out += `## Live fact-check (${rec.factcheck.modelName})\n\n${rec.factcheck.text}\n\n`;
@@ -4234,6 +4237,14 @@ document.addEventListener('click', async e => {
   if (rounds) { S.settings.rounds = Number(rounds.dataset.rounds); saveSettings(); return render(); }
   const len = t.closest('[data-length]');
   if (len) { S.settings.length = len.dataset.length; saveSettings(); return render(); }
+  const ap = t.closest('[data-apick]');
+  if (ap) { const r = ap.dataset.apick; S.aPick.has(r) ? S.aPick.delete(r) : S.aPick.add(r); return render(); }
+  const ai = t.closest('[data-aimg]');
+  if (ai) { const r = ai.dataset.aimg; S.aImg.has(r) ? S.aImg.delete(r) : S.aImg.add(r); return render(); }
+  const aa = t.closest('[data-aarea]');
+  if (aa) { const k = aa.dataset.aarea; S.aAreas.has(k) ? S.aAreas.delete(k) : S.aAreas.add(k); return render(); }
+  const ad = t.closest('[data-adepth]');
+  if (ad) { S.aDepth = ad.dataset.adepth; return render(); }
   const hdel = t.closest('[data-hdel]');
   if (hdel) {
     const d = S.history.find(x => x.id === hdel.dataset.hdel);
@@ -4343,6 +4354,10 @@ document.addEventListener('click', async e => {
   if (act === 'buildNew') return startBuild(null);
   if (act === 'validateNew') return startValidate(null);
   if (act === 'createNew') return startCreate();
+  if (act === 'assessNew') return startAssess();
+  if (act === 'aShowAll') { S.aShowAll = true; return render(); }
+  if (act === 'aNone') { S.aPick.clear(); return render(); }
+  if (act === 'aAddApi') return customForm();
   if (act === 'imgAgain') return anotherVersion(cur);
   if (act === 'captions') return captionModal(cur);
   if (act === 'personaNew') return personaModal();
@@ -4394,6 +4409,10 @@ document.addEventListener('click', async e => {
     }
     S.mode = c.kind || 'debate';
     if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
+    else if (c.kind === 'assess') {
+      S.aPick = new Set(c.contestants.filter(x => x.type === 'text').map(x => x.ref)); S.aImg = new Set(c.contestants.filter(x => x.type === 'image').map(x => x.ref));
+      S.aAreas = new Set(c.areas); S.aDepth = c.depth; S.aSites = c.sites.map(x => x.url).join('\n');
+    }
     else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
     else S.draft = c.question;
     S.current = null; render(); window.scrollTo(0, 0);
@@ -4421,11 +4440,17 @@ document.addEventListener('click', async e => {
     }
   }
 });
+// Keep ⚖️ answer panels open across live updates.
+document.addEventListener('toggle', e => {
+  const d = e.target.closest?.('[data-cdet]');
+  if (d) { const k = 'c:' + d.dataset.cdet; d.open ? S.open.add(k) : S.open.delete(k); }
+}, true);
 document.addEventListener('input', e => {
   if (e.target.id === 'question') S.draft = e.target.value;
   if (e.target.id === 'followQ') S.followDraft = e.target.value;
   if (e.target.id === 'buildQ') S.buildDraft = e.target.value;
   if (e.target.id === 'vUrl') S.vUrl = e.target.value;
+  if (e.target.id === 'aSites') S.aSites = e.target.value;
 });
 document.addEventListener('change', async e => {
   const t = e.target;

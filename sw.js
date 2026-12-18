@@ -1,6 +1,6 @@
 // MAGI service worker: makes the app open offline. API calls are never cached.
-const CACHE = 'magi-v43';
-const ASSETS = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest',
+const CACHE = 'magi-v44';
+const ASSETS = ['./', './index.html', './app.js', './assess.js', './sandbox.html', './styles.css', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', e => {

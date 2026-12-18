@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<!-- MAGI's test sandbox. Code written by an AI under assessment runs here, never in MAGI itself:
+     this page is loaded in an iframe with sandbox="allow-scripts", so it has no access to MAGI's
+     storage or keys, and the policy below blocks all network access. Each job runs in a throwaway
+     worker that is stopped after a few seconds. -->
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:">
+<title>MAGI sandbox</title>
+<script>
+const RUNNER = `
+self.onmessage = e => {
+  const { code, fn, tests } = e.data;
+  let f;
+  try { f = new Function(code + '\\n;return typeof ' + fn + ' === "function" ? ' + fn + ' : undefined;')(); }
+  catch (er) { postMessage({ error: 'The code does not run: ' + (er && er.message || er) }); return; }
+  if (!f) { postMessage({ error: 'No function named ' + fn }); return; }
+  const out = tests.map(([args, want]) => {
+    try {
+      const got = f(...JSON.parse(JSON.stringify(args)));
+      const g = JSON.stringify(got);
+      return { ok: g === JSON.stringify(want), got: String(g).slice(0, 120) };
+    } catch (er) { return { ok: false, got: 'error: ' + String(er && er.message || er).slice(0, 120) }; }
+  });
+  postMessage({ results: out });
+};`;
+let url = null;
+try { url = URL.createObjectURL(new Blob([RUNNER], { type: 'text/javascript' })); } catch {}
+addEventListener('message', e => {
+  const { id, code, fn, tests, ms } = e.data || {};
+  const reply = r => parent.postMessage({ id, ...r }, '*');
+  let w = null;
+  try { w = url && new Worker(url); } catch { w = null; }
+  if (!w) return reply({ error: 'This browser could not start the test sandbox' });
+  const timer = setTimeout(() => { w.terminate(); reply({ error: `Took longer than ${(ms || 3000) / 1000} seconds (endless loop?)` }); }, ms || 3000);
+  w.onmessage = m => { clearTimeout(timer); w.terminate(); reply(m.data); };
+  w.onerror = er => { clearTimeout(timer); w.terminate(); reply({ error: 'The code crashed: ' + (er.message || 'error') }); er.preventDefault?.(); };
+  w.postMessage({ code, fn, tests });
+});
+parent.postMessage({ ready: true }, '*');
+</script>
