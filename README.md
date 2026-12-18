@@ -82,6 +82,8 @@ Describe the picture, pick what it's for (logo symbol, profile picture, banner, 
 
 Save or share any version, pick a different draft with **★ Use**, or tap **Another version** for a new take.
 
+**Use my words exactly:** with this switch on, no AI rewrites your prompt. The image model draws your exact words three times, the models that can see score the takes, and the best one is redrawn at full quality with the same words. With a persona, MAGI adds one sentence (same person as the reference, clothed and platform-safe). The image model's own safety filter still applies; a refusal is shown, never quietly worked around. With it off, the AI art directors turn your idea into detailed prompts, and they may change or tone down details.
+
 **👤 Personas:** save a made-up adult character (name, looks, caption voice and 1–3 reference pictures you frame with a crop tool, or tap **👤 Make persona** on a picture MAGI made). Pick the persona on the Create screen and every concept, draft and final keeps the same face and body: the reference goes to the image model, the critics compare each draft against it, and a model that can see checks the result ("Same person: 9/10", or a ⚠ when it drifts). Persona pictures stay platform-safe (clothed; swimwear and fitness wear are fine). Use only pictures of the made-up character, never of a real person.
 
 **✎ Edit** any picture: describe the change (outfit, background, pose, light), the art director turns it into a precise edit instruction, and FLUX.2 redraws it from the original (Fast ≈ 115 units, Best ≈ 1,700).

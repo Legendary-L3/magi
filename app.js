@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.46';
+const APP_VERSION = '1.47';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -2719,6 +2719,23 @@ function checkMessages(rec, seat, draftShot, finalShot) {
   return [{ role: 'system', content: sys }, { role: 'user', content: [{ type: 'text', text: user }, { type: 'image_url', image_url: { url: draftShot } }, { type: 'image_url', image_url: { url: finalShot } }] }];
 }
 
+/** "Use my words exactly": your prompt as typed. A persona only adds who it is and MAGI's platform-safe rule. */
+function exactPrompt(rec) {
+  const q = rec.question.trim().slice(0, 1900);
+  return rec.persona ? `${q}\n\nThe person is the same person as in image 0: keep the face, hair, skin tone and build identical. Clothed and platform-safe.` : q;
+}
+/** The best draft by the judges' average score ("Draft N: 7/10"). */
+function critiqueWinner(rec, list) {
+  const sum = list.map(() => [0, 0]);
+  for (const t of rec.feed.find(r => r.kind === 'critique')?.turns || []) {
+    if (t.status !== 'done' || /^\s*CANNOT SEE/i.test(t.text)) continue;
+    const scores = (t.text.split(/##\s*Same person/i)[0].split(/##\s*Scores/i)[1] || '');
+    for (const m of scores.matchAll(/Draft\s*(\d+)\s*[:\-–]\s*\**\s*(\d+(?:\.\d+)?)\s*\/\s*10/gi)) { const k = +m[1] - 1; if (sum[k]) { sum[k][0] += Math.min(10, +m[2]); sum[k][1]++; } }
+  }
+  let best = -1, bi = -1;
+  sum.forEach(([a, n], i) => { if (n && a / n > best) { best = a / n; bi = i; } });
+  return bi >= 0 ? list[bi] : null;
+}
 async function startCreate() {
   if (S.run) return toast('Something is already running');
   const q = S.draft.trim();
@@ -2734,12 +2751,12 @@ async function startCreate() {
   if (catalogStale()) await refreshCatalog();
   const plan = planTable();
   const seats = plan.seats.map((m, i) => m && seatFromModel(m, i)).filter(Boolean);
-  if (seats.length < 2) {
+  if (seats.length < (S.settings.cExact ? 0 : 2)) {
     if (btn) { btn.disabled = false; btn.textContent = 'Start creating'; }
     return toast('Need at least 2 available free models. Check your keys in Settings.', 4000);
   }
   const rec = {
-    id: uid(), createdAt: Date.now(), kind: 'create', question: q, purpose: S.cPurpose, aspect: S.cAspect, quality: S.cQuality,
+    id: uid(), createdAt: Date.now(), kind: 'create', question: q, purpose: S.cPurpose, aspect: S.cAspect, quality: S.cQuality, exact: !!S.settings.cExact,
     refs: persona ? [...persona.refs] : [...S.cRefs], persona: persona ? { id: persona.id, name: persona.name, look: persona.look, voice: persona.voice } : null,
     rounds: 1, words: LENGTHS[S.settings.length] || 250, devil: false, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: S.settings.compact,
     seats, moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Art director', color: MOD_COLOR } : null,
@@ -2759,26 +2776,32 @@ async function runCreate(rec) {
   const turnFor = (seat, label) => ({ id: uid(), seatIdx: seat.idx, label: label || seat.label, color: seat.color, text: '', status: 'streaming', notes: [] });
   try {
     const [W, H] = ASPECTS[rec.aspect];
-    // 1. concepts
-    const r1 = { n: 1, kind: 'concepts', title: 'Concepts (everyone at once)', turns: [] };
-    rec.feed.push(r1);
-    await Promise.all(rec.seats.filter(s => s.status === 'active').map(seat => { const t = turnFor(seat); r1.turns.push(t); return runTurn(rec, seat, t, () => conceptMessages(rec, seat), 1); }));
-    if (stopped()) return;
-    const ideas = r1.turns.filter(t => t.status === 'done');
-    if (!ideas.length) { rec.notices.push('No model managed to propose a concept.'); return; }
-    // 2. shortlist
     let concepts = [];
-    if (rec.moderator) {
-      const r2 = { n: 2, kind: 'director', title: "Art director's shortlist", turns: [] };
-      rec.feed.push(r2);
-      const t = turnFor(rec.moderator, 'Art director'); t.color = MOD_COLOR; r2.turns.push(t);
-      rec.moderator.status = 'active';
-      if (await runTurn(rec, rec.moderator, t, () => directorMessages(rec), 2, { temperature: 0.5 })) concepts = parseConcepts(t.text);
-    }
-    if (stopped()) return;
-    if (!concepts.length) { // fall back to the seats' own prompts
-      concepts = ideas.slice(0, 3).map(t => ({ title: ((t.text.match(/##\s*Concept\s*\n+(.+)/i) || [])[1] || t.label).replace(/[*_]/g, '').trim(), prompt: ((t.text.match(/##\s*Prompt\s*\n+([\s\S]*?)(?=\n##|$)/i) || [])[1] || t.text).trim().slice(0, 1800) }));
-      rec.notices.push("The art director's shortlist couldn't be read, so the seats' own prompts were used.");
+    if (rec.exact) {
+      // Your words exactly: no AI rewrites the prompt. Three takes (different seeds) of the same words.
+      const p = exactPrompt(rec);
+      concepts = [1, 2, 3].map(n => ({ title: `Your words · take ${n}`, prompt: p }));
+    } else {
+      // 1. concepts
+      const r1 = { n: 1, kind: 'concepts', title: 'Concepts (everyone at once)', turns: [] };
+      rec.feed.push(r1);
+      await Promise.all(rec.seats.filter(s => s.status === 'active').map(seat => { const t = turnFor(seat); r1.turns.push(t); return runTurn(rec, seat, t, () => conceptMessages(rec, seat), 1); }));
+      if (stopped()) return;
+      const ideas = r1.turns.filter(t => t.status === 'done');
+      if (!ideas.length) { rec.notices.push('No model managed to propose a concept.'); return; }
+      // 2. shortlist
+        if (rec.moderator) {
+        const r2 = { n: 2, kind: 'director', title: "Art director's shortlist", turns: [] };
+        rec.feed.push(r2);
+        const t = turnFor(rec.moderator, 'Art director'); t.color = MOD_COLOR; r2.turns.push(t);
+        rec.moderator.status = 'active';
+        if (await runTurn(rec, rec.moderator, t, () => directorMessages(rec), 2, { temperature: 0.5 })) concepts = parseConcepts(t.text);
+      }
+      if (stopped()) return;
+      if (!concepts.length) { // fall back to the seats' own prompts
+        concepts = ideas.slice(0, 3).map(t => ({ title: ((t.text.match(/##\s*Concept\s*\n+(.+)/i) || [])[1] || t.label).replace(/[*_]/g, '').trim(), prompt: ((t.text.match(/##\s*Prompt\s*\n+([\s\S]*?)(?=\n##|$)/i) || [])[1] || t.text).trim().slice(0, 1800) }));
+        rec.notices.push("The art director's shortlist couldn't be read, so the seats' own prompts were used.");
+      }
     }
     // 3. drafts
     const refs = rec.refs || [];
@@ -2804,7 +2827,10 @@ async function runCreate(rec) {
     if (stopped()) return;
     // 5. winner + final prompt
     let winner = ok[0], useRef = true, finalPrompt = '';
-    if (rec.moderator) {
+    if (rec.exact) {
+      // The judges' scores pick the best take; the final uses your words again, at full quality.
+      winner = critiqueWinner(rec, judged) || ok[0]; useRef = false; finalPrompt = exactPrompt(rec);
+    } else if (rec.moderator) {
       const r4 = { n: 4, kind: 'final', title: 'Final prompt', turns: [] };
       rec.feed.push(r4);
       const t = turnFor(rec.moderator, 'Art director'); t.color = MOD_COLOR; r4.turns.push(t);
@@ -2853,10 +2879,10 @@ async function anotherVersion(rec) {
   const base = rec.images.find(i => i.id === rec.pick);
   if (!base) return;
   // From a final: same prompt, new seed. From a draft you picked: redraw that draft at full quality.
-  const prompt = base.kind === 'final' ? base.prompt : `Recreate image 0 at higher quality and detail, keeping its composition, subject and colours. ${base.prompt}`;
+  const prompt = base.kind === 'final' || rec.exact ? base.prompt : `Recreate image 0 at higher quality and detail, keeping its composition, subject and colours. ${base.prompt}`;
   S.run = { rec, ctrl: new AbortController(), stopped: false };
   rec.status = 'running'; wakeLock(true);
-  const img = { id: uid(), kind: 'final', title: `Version ${rec.images.filter(i => i.kind === 'final').length + 1}`, prompt, model: 'flux-2-klein-9b', w: base.w, h: base.h, seed: Math.floor(Math.random() * 1e9), status: 'waiting', fromDraft: base.kind === 'final' ? base.fromDraft : base.id };
+  const img = { id: uid(), kind: 'final', title: `Version ${rec.images.filter(i => i.kind === 'final').length + 1}`, prompt, model: 'flux-2-klein-9b', w: base.w, h: base.h, seed: Math.floor(Math.random() * 1e9), status: 'waiting', fromDraft: rec.exact ? null : base.kind === 'final' ? base.fromDraft : base.id };
   rec.images.push(img); render();
   try {
     const d = img.fromDraft && rec.images.find(i => i.id === img.fromDraft);
@@ -2928,6 +2954,7 @@ function createSetupHTML() {
     <div class="seg">${Object.entries(ASPECTS).map(([k, a]) => `<button data-caspect="${k}" class="${S.cAspect === k ? 'on' : ''}">${a[2]}</button>`).join('')}</div>
     <div class="small muted" style="margin:12px 0 6px">Quality</div>
     <div class="seg"><button data-cquality="best" class="${S.cQuality === 'best' ? 'on' : ''}">Best (drafts + final)</button><button data-cquality="fast" class="${S.cQuality === 'fast' ? 'on' : ''}">Fast (drafts only)</button></div>
+    <div style="margin-top:12px">${toggleHTML('cExact', 'Use my words exactly', S.settings.cExact ? 'Your prompt goes to the image model as typed: no AI rewrites it.' : 'Off: AI art directors turn your idea into detailed prompts first, and they may change or tone down details.')}</div>
     ${personaPickerHTML()}
     ${persona ? `<p class="small muted" style="margin:8px 0 0">Every picture shows <b>${esc(persona.name)}</b>, using ${persona.refs.length} saved reference picture${persona.refs.length > 1 ? 's' : ''}. Kept platform-safe (clothed; swimwear and fitness wear are fine).</p>` : `<div class="small muted" style="margin:12px 0 6px">Reference pictures (optional, up to 2): a style, a product, an old logo…</div>
     <div class="refs">${S.cRefs.map((u, i) => `<span class="refwrap"><img src="${u}" alt="reference"><button class="refx" data-refx="${i}">×</button></span>`).join('')}
@@ -2935,7 +2962,8 @@ function createSetupHTML() {
   </div>`;
   if (!relayURL()) h += `<div class="card warn"><b>Create needs your relay.</b> The same free Cloudflare Worker draws the pictures with Cloudflare's free image models. <button class="btn sm" data-act="goSettings">Set it up</button></div>`;
   else if (S.settings.relayInfo && !S.settings.relayInfo.image) h += `<div class="card warn"><b>Your relay can't make images yet.</b> Paste in the new relay code and add the Workers AI binding (guide step 6), then tap Check relay in Settings. <a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Guide ↗</a></div>`;
-  h += `<p class="small muted" style="margin:6px 2px 0">Every seat proposes a concept, the art director shortlists 3, a fast model drafts them, the models that can see judge the drafts, and the best model renders the winner at full quality. This run uses about ${cost.toLocaleString()} of your ${DAILY_UNITS.toLocaleString()} free image units today (${Math.max(0, DAILY_UNITS - used).toLocaleString()} left, resets at midnight UTC).</p>`;
+  h += S.settings.cExact ? `<p class="small muted" style="margin:6px 2px 0">Your exact words are drawn 3 times, the models that can see judge the takes, and the best one is redrawn at full quality.${persona ? ` With a persona, MAGI adds one sentence: the same person as the reference, clothed and platform-safe.` : ''} The image model's own safety filter still applies: if it refuses, you'll see that, nothing is quietly changed. This run uses about ${cost.toLocaleString()} of your ${DAILY_UNITS.toLocaleString()} free image units today (${Math.max(0, DAILY_UNITS - used).toLocaleString()} left).</p>`
+    : `<p class="small muted" style="margin:6px 2px 0">Every seat proposes a concept, the art director shortlists 3, a fast model drafts them, the models that can see judge the drafts, and the best model renders the winner at full quality. This run uses about ${cost.toLocaleString()} of your ${DAILY_UNITS.toLocaleString()} free image units today (${Math.max(0, DAILY_UNITS - used).toLocaleString()} left, resets at midnight UTC).</p>`;
   return h;
 }
 
@@ -3845,7 +3873,7 @@ function setupHTML() {
     </div>
     <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : cre ? 'createNew' : asx ? 'assessNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : cre ? 'Start creating' : asx ? 'Start assessment' : 'Start debate'}</button>
     <p class="small muted" style="text-align:center">${asx ? (c => `About ${c.requests} free requests${c.pics ? ` + ${c.pics} pictures` : ''}${c.browserMin ? ` + about ${c.browserMin} of 10 daily browser minutes` : ''}`)(assessCost()) : cre
-      ? `About ${plan.seats.filter(Boolean).length * 2 + 3} free requests + ${S.cQuality === 'best' ? 5 : 4} pictures`
+      ? `About ${S.settings.cExact ? plan.seats.filter(Boolean).length + 1 : plan.seats.filter(Boolean).length * 2 + 3} free requests + ${S.cQuality === 'best' ? 5 : 4} pictures`
       : `About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''}`} · keep MAGI open while it runs</p>`;
   return h;
 }
@@ -4420,7 +4448,7 @@ document.addEventListener('click', async e => {
       stopDebate();
     }
     S.mode = c.kind || 'debate';
-    if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
+    if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.settings.cExact = !!c.exact; saveSettings(); S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
     else if (c.kind === 'assess') {
       S.aPick = new Set(c.contestants.filter(x => x.type === 'text' && !x.web).map(x => x.ref)); S.aWeb = new Set(c.contestants.filter(x => x.web && webSites().some(w => w.id === x.id)).map(x => x.id));
       if (c.customText) S.settings.aCustom = c.customText;
