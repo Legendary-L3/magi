@@ -278,3 +278,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .asset figcaption { font-size: 12px; overflow-wrap: anywhere; display: flex; flex-direction: column; }
 .small.err, span.err { color: #ff7a7a; }
 .repochip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 14px; }
+/* plain answer first, details folded */
+.verdict.answer { background: linear-gradient(var(--panel), var(--panel)) padding-box, linear-gradient(135deg, #4fd1a5, var(--accent)) border-box; }
+.verdict.answer .vh { color: #4fd1a5; }
+.verdict.answer .body { font-size: 17px; line-height: 1.5; }
+.verdict.answer .body ol, .verdict.answer .body ul { padding-left: 22px; }
+.verdict.answer .body li { margin: 8px 0; }
+.details-card { border: 1px solid var(--line, #2a3142); border-radius: var(--r); padding: 12px 14px; margin: 10px 0 14px; background: var(--panel); }
+.details-card > summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+.details-card[open] > summary { margin-bottom: 8px; }

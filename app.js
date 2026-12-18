@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.35';
+const APP_VERSION = '1.36';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -769,7 +769,8 @@ function moderatorMessages(rec, compact = false) {
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
   const code = rec.repoData ? `The debate was about the GitHub repository ${rec.repoData.repo}; the seats saw its code. What you need of it:\n\n${repoText(rec.repoData, compact ? 2500 : 8000)}\n---\n\n` : '';
   const user = code + followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${self}${devil}${fc}\n\n` +
-    'Write the final report in Markdown with exactly these sections, under 450 words in total:\n' +
+    'Write the final report in Markdown with exactly these sections. The first section is what most people will read, so it must stand on its own; the rest, under 450 words in total, explains how the panel got there:\n' +
+    '## The answer\n(Plain everyday words, no jargon, no seat names, no talk about the debate. If the question asks for recommendations, steps, options or a ranking, give a numbered list, most important first, at most 7 items, each ONE short line: what to do, then a dash and why in a few words. Otherwise 1–3 short sentences. Leave out anything the fact-check proved wrong. If the panel could not see something it needed (e.g. a file), end with one line saying so.)\n' +
     '## Verdict\n(2–4 sentences: the best overall answer, given the debate)\n' +
     '## Where they agree\n(bullets)\n' +
     '## Where they disagree\n(bullets, naming which seats hold which view)\n' +
@@ -3412,20 +3413,22 @@ async function loadRepo(full) {
   const branch = info.default_branch || 'main';
   const tree = (await gh(`/repos/${o}/${r}/git/trees/${encodeURIComponent(branch)}?recursive=1`)).tree || [];
   const blobs = tree.filter(x => x.type === 'blob' && !REPO_SKIP.test(x.path));
-  const pick = blobs.filter(x => REPO_TEXT.test(x.path) && !REPO_NOISE.test(x.path) && (x.size || 0) < 250000)
+  const pick = blobs.filter(x => REPO_TEXT.test(x.path) && !REPO_NOISE.test(x.path) && (x.size || 0) < 3000000)
     .sort((a, b) => repoRank(a.path, a.size) - repoRank(b.path, b.size)).slice(0, 40);
-  const files = [];
+  const files = [], missed = [];
+  const KEEP = 150000; // a huge file keeps its start: more than any free model can take anyway
   for (let i = 0; i < pick.length; i += 6) {
     await Promise.all(pick.slice(i, i + 6).map(async b => {
       try {
         const j = await gh(`/repos/${o}/${r}/git/blobs/${b.sha}`);
-        const text = new TextDecoder().decode(Uint8Array.from(atob(String(j.content || '').replace(/\s/g, '')), ch => ch.charCodeAt(0)));
+        let text = new TextDecoder().decode(Uint8Array.from(atob(String(j.content || '').replace(/\s/g, '')), ch => ch.charCodeAt(0)));
+        if (text.length > KEEP) text = text.slice(0, KEEP) + `\n… (cut: this file is ${Math.round(text.length / 1000)}k characters; only the start was loaded)`;
         files.push({ path: b.path, text });
-      } catch {}
+      } catch (e) { missed.push(b.path); }
     }));
   }
   files.sort((a, b) => repoRank(a.path, a.text.length) - repoRank(b.path, b.text.length));
-  return { repo: info.full_name || full, branch, private: !!info.private, paths: blobs.map(x => x.path), files, at: Date.now() };
+  return { repo: info.full_name || full, branch, private: !!info.private, paths: blobs.map(x => x.path), files, missed, at: Date.now() };
 }
 /** The repository as text, within a character budget: the file list, then the most important files (long ones cut). */
 function repoText(rd, budget) {
@@ -3443,6 +3446,7 @@ function repoText(rd, budget) {
     out += head + text + tail; left -= head.length + text.length + tail.length;
   }
   if (skipped.length) out += `Not shown (no room in this model's free limit): ${skipped.join(', ')}\n`;
+  if (rd.missed?.length) out += `Could not be loaded from GitHub: ${rd.missed.join(', ')}\n`;
   return out;
 }
 /** How much code a seat gets: free limits differ a lot by provider. */
@@ -3462,7 +3466,7 @@ function repoChipHTML() {
   if (S.repoLoading) return `<div class="repochip"><span class="pulse"></span> Loading ${esc(S.repoLoading)}…</div>`;
   if (!rd) return `<button class="btn sm" data-act="repoPick">📂 About one of my repositories…</button>`;
   const kb = Math.round(rd.files.reduce((n, f) => n + f.text.length, 0) / 1000);
-  return `<div class="repochip">📂 <b>${esc(rd.repo)}</b> <span class="small muted">${rd.files.length} of ${rd.paths.length} files loaded · ${kb}k characters</span>
+  return `<div class="repochip">📂 <b>${esc(rd.repo)}</b> <span class="small muted">${rd.files.length} of ${rd.paths.length} files loaded · ${kb}k characters${rd.missed?.length ? ` · <span class="err">couldn't load ${esc(rd.missed.join(', '))}</span>` : ''}</span>
     <button class="btn sm" data-act="repoPick">Change</button><button class="btn sm" data-act="repoClear">×</button></div>`;
 }
 async function repoPickModal() {
@@ -3663,6 +3667,13 @@ function setupHTML() {
   return h;
 }
 
+/** Splits a verdict into its plain "The answer" section and the rest (null if it has none yet). */
+function splitAnswer(text) {
+  const t = stripThink(text || '');
+  const m = t.match(/^\s*#{1,3}\s*The answer\s*\n([\s\S]*?)(?=^\s*#{1,3}\s|$(?![\s\S]))/mi);
+  if (!m || !m[1].trim()) return null;
+  return { answer: m[1].trim(), rest: t.slice(m.index + m[0].length).trim() };
+}
 function bodyHTML(t) {
   const raw = t.text || '';
   const clean = stripThink(raw);
@@ -3713,7 +3724,13 @@ function debateHTML(rec) {
   const kin = sameCompanyAsModerator(rec);
   if (kin.length) h += `<div class="notice">⚠ The moderator is from the same company as ${esc(kin.join(' and '))} (no outside model was available). It was told not to favour ${kin.length > 1 ? 'them' : 'it'}.</div>`;
   const s = rec.summary;
-  if (s) {
+  const ans = s && splitAnswer(s.text);
+  if (ans) {
+    h += `<section class="verdict answer"><div class="vh">✅ THE ANSWER <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span></div>
+      ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
+      <div class="body">${md(ans.answer)}</div></section>`;
+    if (ans.rest) h += `<details class="details-card"${S.open.has('summary') ? ' open' : ''}><summary>How the panel decided: agreements, disagreements, confidence</summary><div class="body">${md(ans.rest)}</div></details>`;
+  } else if (s) {
     h += `<section class="verdict" data-turn="summary"><div class="vh">◎ MAGI VERDICT <span class="model">${esc(s.modelName || '')} ${statusHTML(s)}</span>${s.status === 'streaming' && S.run ? `<button class="btn sm skip" data-skip="summary">⏭ Skip</button>` : ''}</div>
       ${s.notes.map(n => `<div class="note">${esc(n)}</div>`).join('')}
       ${errorsHTML(s)}
@@ -3957,7 +3974,8 @@ async function shareDebate(rec) {
   const text = debateMarkdown(rec);
   const el = $('#modal');
   el.innerHTML = `<div class="sheet"><h3>Share or manage</h3><div class="stack">
-    <button class="btn block" data-s="share">Share as text…</button>
+    ${splitAnswer(rec.summary?.text) ? '<button class="btn block primary" data-s="short">Share just the answer…</button>' : ''}
+    <button class="btn block" data-s="share">Share everything as text…</button>
     <button class="btn block" data-s="copy">Copy to clipboard</button>
     <button class="btn block danger" data-s="delete">Delete this debate</button>
     <button class="btn block" data-s="close">Cancel</button></div></div>`;
@@ -3966,7 +3984,10 @@ async function shareDebate(rec) {
     const b = e.target.closest('[data-s]'); if (!b && e.target !== el) return;
     const a = b ? b.dataset.s : 'close';
     el.classList.add('hidden');
-    if (a === 'share') {
+    if (a === 'short') {
+      const short = `${rec.question}\n\n${splitAnswer(rec.summary.text).answer}\n\n(MAGI · ${rec.seats.filter(x => x.status !== 'dropped').length} AI models debated this)`;
+      try { await navigator.share({ title: 'MAGI answer', text: short }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(short); toast('Copied to clipboard'); } }
+    } else if (a === 'share') {
       try { await navigator.share({ title: rec.kind === 'validate' ? 'MAGI report' : 'MAGI debate', text }); } catch (er) { if (er.name !== 'AbortError') { await navigator.clipboard?.writeText(text); toast('Copied to clipboard'); } }
     } else if (a === 'copy') {
       try { await navigator.clipboard.writeText(text); toast('Copied to clipboard'); } catch { toast('Copy failed'); }
