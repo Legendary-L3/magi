@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.40';
+const APP_VERSION = '1.41';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -3859,17 +3859,17 @@ function debateHTML(rec) {
 }
 
 function historyHTML() {
-  let h = `<h1>History</h1>`;
+  let h = `<div class="row" style="align-items:center"><h1 class="grow">History</h1>${S.history.length ? '<button class="btn sm danger" data-act="wipe">Clear all</button>' : ''}</div>`;
   if (!S.history.length) return h + `<p class="muted">No debates yet. Your debates are saved on this iPhone only.</p>`;
   for (const d of S.history) {
     const st = d.status === 'done' ? '' : `<span class="badge">${S.run?.rec.id === d.id ? 'running' : d.status}</span>`;
     const sc = d.kind === 'validate' && overallOf(d);
     const thumb = d.kind === 'create' && d.images?.find(i => i.id === d.pick)?.src;
     const fu = d.kind === 'create' ? '<span class="badge">create</span>' : d.kind === 'build' ? '<span class="badge">build</span>' : d.kind === 'validate' ? `<span class="badge">${sc ? sc + '/100' : 'validate'}</span>` : d.parentId ? '<span class="badge">follow-up</span>' : '';
-    h += `<button class="hitem${thumb ? ' withthumb' : ''}" data-open="${d.id}">${thumb ? `<img class="hthumb" src="${thumb}" alt="">` : ''}<div class="hq">${d.kind === 'create' ? '🎨 ' : d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
-      <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>`;
+    h += `<div class="hrow"><button class="hitem${thumb ? ' withthumb' : ''}" data-open="${d.id}">${thumb ? `<img class="hthumb" src="${thumb}" alt="">` : ''}<div class="hq">${d.kind === 'create' ? '🎨 ' : d.kind === 'build' ? '🛠 ' : d.kind === 'validate' ? '🔎 ' : d.parentId ? '↪ ' : ''}${esc(d.question)}${fu}${st}</div>
+      <div class="hm">${fmtDate(d.createdAt)} · ${d.seats.map(s => esc(s.name)).join(', ')}</div></button>${S.run?.rec.id === d.id ? '' : `<button class="hdel" data-hdel="${d.id}" aria-label="Delete">🗑</button>`}</div>`;
   }
-  h += `<p class="small muted">Delete a debate by opening it and using Share → Delete, or clear everything in Settings.</p>`;
+  h += `<p class="small muted">🗑 deletes one item. Clear all deletes every debate, build, check and picture (your personas are kept).</p>`;
   return h;
 }
 
@@ -4143,6 +4143,14 @@ document.addEventListener('click', async e => {
   if (rounds) { S.settings.rounds = Number(rounds.dataset.rounds); saveSettings(); return render(); }
   const len = t.closest('[data-length]');
   if (len) { S.settings.length = len.dataset.length; saveSettings(); return render(); }
+  const hdel = t.closest('[data-hdel]');
+  if (hdel) {
+    const d = S.history.find(x => x.id === hdel.dataset.hdel);
+    if (!d || !confirm(`Delete "${d.question.slice(0, 80)}"? This cannot be undone.`)) return;
+    await DB.del(d.id); S.history = S.history.filter(x => x !== d);
+    if (S.current?.id === d.id) S.current = null;
+    toast('Deleted'); return render();
+  }
   const open = t.closest('[data-open]');
   if (open) {
     let d = S.run?.rec.id === open.dataset.open ? S.run.rec : S.history.find(x => x.id === open.dataset.open);
@@ -4312,7 +4320,13 @@ document.addEventListener('click', async e => {
   if (act === 'export') return exportData();
   if (act === 'import') return $('#importFile').click();
   if (act === 'wipe') {
-    if (confirm('Delete ALL saved debates from this iPhone? Your personas are kept. This cannot be undone.')) { for (const d of await DB.all()) if (d.kind !== 'persona') await DB.del(d.id); S.history = []; if (!S.run) S.current = null; toast('All debates deleted'); render(); }
+    if (confirm('Delete ALL history (debates, builds, checks and pictures) from this iPhone? Your personas are kept. This cannot be undone.')) {
+      const keep = S.run?.rec.id; // a run in progress is kept
+      for (const d of await DB.all()) if (d.kind !== 'persona' && d.id !== keep) await DB.del(d.id);
+      S.history = S.history.filter(x => x.id === keep);
+      if (S.current && S.current.id !== keep) S.current = null;
+      toast(keep ? 'History cleared (the run in progress was kept)' : 'History cleared'); render();
+    }
   }
 });
 document.addEventListener('input', e => {

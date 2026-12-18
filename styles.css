@@ -287,3 +287,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .details-card { border: 1px solid var(--line, #2a3142); border-radius: var(--r); padding: 12px 14px; margin: 10px 0 14px; background: var(--panel); }
 .details-card > summary { cursor: pointer; font-weight: 600; color: var(--muted); }
 .details-card[open] > summary { margin-bottom: 8px; }
+.hrow { display: flex; gap: 8px; align-items: stretch; margin-bottom: 10px; }
+.hrow .hitem { margin-bottom: 0; flex: 1; min-width: 0; }
+.hdel { flex: none; width: 48px; border-radius: var(--r); border: 1px solid var(--line); background: var(--panel); font-size: 18px; cursor: pointer; }
