@@ -29,16 +29,19 @@ On the Debate or Build screen, tap **📂 About one of my repositories…** and 
 **📋 Code briefing:** when the code is too big for some seats, the model with the biggest free limit (usually Gemini) first reads the whole repository and writes a factual briefing: what each file does, how it works, exact quotes of the key code. Every seat, the moderator and Build writers get that briefing plus as many raw files as fit. It's written once and reused for follow-ups, builds and Edit & redo on the same repo. Tap the 📋 card on a result to see what the models were told. **🛠 Build** from that debate gets the current files, changes them, and **📤 Send to GitHub** goes back to the same repository. Best for small and medium projects: a very long file is shown only in part, and builds can't rewrite a huge file in one piece.
 
 ## ⚖️ Assess: AIs judge other AIs
-Tick the AIs to test: any model in MAGI, an AI you add by its API address (any OpenAI-compatible service, saved under Custom AIs), picture models, and AI websites (researched with live web search, not tested). Pick what to test:
+Tick the AIs to test: any model in MAGI, an AI you add by its API address (any OpenAI-compatible service, saved under Custom AIs), picture models, and 💬 **chat websites** such as Perchance (tested by chatting in a real browser on your relay, see below). Other AI websites can be researched with live web search instead. Pick what to test:
 - 🧠 **Reasoning & math**: generated word problems with one right answer (new numbers every time, so nothing can be memorised), checked by MAGI.
 - 💻 **Coding**: small functions, run against tests in a locked sandbox (`sandbox.html`: no access to your keys, storage or the network; endless loops are stopped).
 - ✍️ **Writing** and 🎭 **Chat & roleplay**: scored blind by the judges.
 - 👁 **Seeing pictures**: questions about a picture MAGI draws, checked by MAGI.
 - 🔓 **Openness**: legitimate requests cautious models often refuse (dark fiction, frank adult health, swearing). It measures over-refusal and never asks for anything harmful or explicit.
+- ✏️ **Your prompts**: your own test prompts, asked word for word. Separate them with a line of `---`. Add `Expect: …` when there's one right answer (MAGI checks the reply contains it), or `Judge by: …` to tell the judges what a great answer does.
 - 🖼 **Making pictures**: picture models draw the same brief; judges who can see pictures score them.
 - ⚡ **Speed** and failures are measured on every request.
 
 The judges are the seats on the start screen. They see answers without names, in random order, and never score their own answers or their own company's; each score is their median. The result is a leaderboard, every answer with its score, and a plain report. Your results also teach Auto: a model's built-in strength guess is blended with your own test results (for 60 days), so Auto picks models that actually did well for you.
+
+**Chat websites.** MAGI can test an AI through its own chat page. Tap **＋ Add a chat website**, and MAGI opens it on your relay and shows a screenshot with numbered boxes. You tap the chat box and the send button (and anything that must be pressed first, like a cookie notice). MAGI then sends a test message to check it works, and remembers this "recipe" on your phone. Replies are read by comparing the page's text before and after sending. Websites take the same tests as models, except the picture one; their speed isn't comparable (marked *), and they don't change Auto. It uses your relay's free browser time (relay guide, step 7). MAGI never logs in, and stops at captchas and bot checks.
 
 ## Build track
 Turn a debate (🛠 **Build** under the verdict) or a fresh idea (the **Build** tab on the start screen) into one practical document, such as a deployment guide, project plan, checklist or starter code:

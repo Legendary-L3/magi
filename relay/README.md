@@ -1,14 +1,15 @@
 # MAGI relay (free, about 5 minutes)
 
-A tiny Cloudflare Worker that does three jobs MAGI can't do from inside a browser:
+A tiny Cloudflare Worker that does the jobs MAGI can't do from inside a browser:
 
 - **GitHub Models:** GitHub won't answer requests that come straight from a web app, so the relay passes them on.
 - **Validate:** browsers don't let one website read another, so the relay reads the page you want checked (and its security settings) and takes an iPhone screenshot of it.
 - **🎨 Create:** draws pictures with Cloudflare's free FLUX image models (step 6).
+- **⚖️ Assess:** chats with an AI through its own web page in a real browser, so websites like Perchance can be tested (step 7).
 
 It runs on Cloudflare's free plan, stores nothing, and only MAGI can use it.
 
-> **Already have a relay?** Do step 2 again with the new code (Edit code → select all → paste → Deploy), then step 5 for screenshots and step 6 for pictures. Your address stays the same.
+> **Already have a relay?** If it's connected to GitHub (see "Easier on a phone" below), it updates itself: just check **Deployments** shows a new version, then do step 7. If you pasted the code by hand, connect it to GitHub now: since version 4 the relay uses a browser library that the paste editor can't load. Your address stays the same.
 
 You can do all of this on your iPhone, in Safari or Firefox.
 
@@ -77,6 +78,28 @@ If you connected the Worker to GitHub (above), this step is already done: skip t
 5. In MAGI → **Settings** → **Validate**, tap **Check relay**. It should now also say **✓ Pictures**.
 
 The free plan includes 10,000 "neurons" a day (resets at midnight UTC). One Create run in Best quality uses about 2,000 (three drafts at about 100 each, plus one full-quality final at about 1,700), so about 4–5 runs a day; Fast quality (drafts only) uses about 300–400. MAGI counts what you've used today and warns you before a run would go over. If it does run out, Cloudflare simply refuses more pictures until midnight UTC. Nothing is charged on the free plan.
+
+## 7. Website chat for ⚖️ Assess (optional, free)
+Lets MAGI test an AI through its chat page (for example `perchance.org/ai-chat`): it opens the page in a real browser on your relay, types each test question, and reads the reply.
+
+If you connected the Worker to GitHub (above), this is already set up: `wrangler.toml` adds the browser (`BROWSER`) and the Node.js compatibility it needs, and Cloudflare installs the browser library during the build. Check it:
+
+1. Open your Worker's address in Safari. It should say **Website chat: ready** and **version 4**.
+2. In MAGI → **Settings** → **Validate**, tap **Check relay**. It should now also say **✓ Website chat**.
+
+If the build fails, open **Deployments** → the failed build → **View build** and send the log to whoever set this up.
+
+**Teaching MAGI a site.** In ⚖️ Assess, tap **＋ Add a chat website** and type the chat page's address. MAGI shows a screenshot with numbered boxes over everything you can type into (blue) or press (orange):
+- **✏️ Chat box:** tap the box you'd type a message into.
+- **➤ Send button:** tap the button that sends it, or choose **I press Enter**.
+- **👆 Press first:** if something is in the way (a cookie notice, a "Start chatting" button), tap it first. MAGI presses it and takes a new screenshot.
+- **🧪 Test it:** MAGI sends "Reply with just the word PINEAPPLE." and shows what came back. Save when it works.
+
+If you skip the taps, MAGI guesses (the biggest chat box, and Enter or the nearest send button). The test tells you whether the guess worked. MAGI reads replies by comparing the page's text before and after sending, so it never needs to know where replies appear. Sites change: if a site stops answering, tap **Teach** next to it and do it again.
+
+**Limits.** The same 10 free browser minutes a day as screenshots. Each question takes about 20–40 seconds, so a quick assessment of one website uses about 3–5 minutes. Websites are tested one at a time, and their speed isn't comparable with API models (marked with *). They skip the 👁 picture test.
+
+**Be fair to the sites.** Only use sites whose rules allow it. MAGI types like a person, one message at a time. It never logs in, and it stops at captchas and bot checks: it doesn't try to get past them.
 
 ## What Validate checks (and what it doesn't)
 - It reads the page like a visitor would: headers, links, scripts, forms, text, and the screenshot.

@@ -7,15 +7,21 @@
 //    iPhone-sized screenshot with Cloudflare's free Browser Run.
 // 3. Create: /image makes pictures with Cloudflare's free Workers AI image models (FLUX).
 //
+// 4. Assess: /webchat/probe and /webchat/send chat with an AI through its own web page in a real
+//    browser (Cloudflare's free Browser Run, through the BROWSER binding in wrangler.toml).
+//
 // It stores nothing and logs nothing. Your GitHub token passes through on each request and is never
 // saved. Only MAGI (the address below) may use it.
+
+import puppeteer from '@cloudflare/puppeteer';
+import { openPage, runPre, scan, guessInput, guessSend, converse } from './webchat.js';
 
 // The web address MAGI runs on. Change this if you host MAGI somewhere else.
 const ALLOWED_ORIGINS = ['https://legendary-l3.github.io'];
 
 const UPSTREAM = 'https://models.github.ai';
 const GITHUB_PATHS = /^\/(inference\/chat\/completions|catalog\/models)$/;
-const RELAY_VERSION = 3;
+const RELAY_VERSION = 4;
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
 const MAX_HTML = 400000; // characters of page source sent back to MAGI
 // Files that should never be public on a website. Checked only when you say the site is yours.
@@ -43,7 +49,7 @@ export default {
 
     // Opening the address in a browser shows that the relay is up.
     if (url.pathname === '/' && request.method === 'GET') {
-      return new Response(`MAGI relay is running (version ${RELAY_VERSION}). Screenshots: ${canRender(env) ? 'ready' : 'not set up'}. Images: ${env.AI?.run ? 'ready' : 'not set up'}. Paste this address into MAGI → Settings.`, {
+      return new Response(`MAGI relay is running (version ${RELAY_VERSION}). Screenshots: ${canRender(env) ? 'ready' : 'not set up'}. Images: ${env.AI?.run ? 'ready' : 'not set up'}. Website chat: ${canChat(env) ? 'ready' : 'not set up'}. Paste this address into MAGI → Settings.`, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8', ...cors },
       });
     }
@@ -51,11 +57,13 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
 
     if (url.pathname === '/status' && request.method === 'GET') {
-      return json(200, { version: RELAY_VERSION, inspect: true, render: canRender(env), image: !!env.AI?.run }, cors);
+      return json(200, { version: RELAY_VERSION, inspect: true, render: canRender(env), image: !!env.AI?.run, webchat: canChat(env) }, cors);
     }
     if (url.pathname === '/inspect' && request.method === 'POST') return inspect(request, cors);
     if (url.pathname === '/render' && request.method === 'POST') return render(request, env, cors);
     if (url.pathname === '/image' && request.method === 'POST') return image(request, env, cors);
+    if (url.pathname === '/webchat/probe' && request.method === 'POST') return webchat(request, env, cors, 'probe');
+    if (url.pathname === '/webchat/send' && request.method === 'POST') return webchat(request, env, cors, 'send');
 
     if (!GITHUB_PATHS.test(url.pathname)) return json(404, { error: { message: 'Unknown path.' } }, cors);
     if (!['GET', 'POST'].includes(request.method)) return json(405, { error: { message: 'Method not allowed.' } }, cors);
@@ -83,6 +91,7 @@ export default {
 function json(status, body, cors) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...cors } });
 }
+const canChat = env => !!(env.BROWSER && typeof env.BROWSER.fetch === 'function');
 const canRender = env => !!(env.BROWSER?.quickAction || (env.CF_ACCOUNT_ID && env.CF_API_TOKEN));
 
 /** Only public web pages: no internal addresses, no other ports, no logins in the address. */
@@ -276,4 +285,43 @@ async function image(request, env, cors) {
   if (!b64) return json(502, { error: 'The image model returned no picture.' }, cors);
   const mime = b64.startsWith('/9j/') ? 'image/jpeg' : b64.startsWith('iVBOR') ? 'image/png' : b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg';
   return json(200, { image: `data:${mime};base64,${b64}` }, cors);
+}
+
+/**
+ * Chat with an AI through its web page.
+ * probe: { url, pre } → a screenshot plus everything you can type into or press (numbered boxes), and MAGI's guess.
+ * send:  { url, recipe, messages: [up to 4 strings] } → each reply, in one conversation.
+ */
+async function webchat(request, env, cors, mode) {
+  if (!canChat(env)) return json(501, { error: 'Website chat is not set up on this relay yet (see the guide, step 7).' }, cors);
+  let body;
+  try { body = await request.json(); } catch { return json(400, { error: 'Send JSON: {"url": "https://…"}' }, cors); }
+  const u = publicURL(body.url);
+  if (!u) return json(400, { error: 'That is not a public web address (https://…).' }, cors);
+  const ref = r => r && typeof r.sel === 'string' && r.sel.length < 600 ? { frame: String(r.frame || '').slice(0, 500), sel: r.sel } : null;
+  const recipe = body.recipe || {};
+  const clean = { pre: (Array.isArray(recipe.pre) ? recipe.pre : Array.isArray(body.pre) ? body.pre : []).map(ref).filter(Boolean).slice(0, 4), input: ref(recipe.input), send: ref(recipe.send), enter: !!recipe.enter };
+  let browser;
+  const started = Date.now();
+  try {
+    browser = await puppeteer.launch(env.BROWSER);
+    const page = await openPage(browser, u.href, IPHONE_UA);
+    if (mode === 'probe') {
+      await runPre(page, clean.pre);
+      const items = await scan(page);
+      const input = guessInput(items), send = guessSend(items, input);
+      const shot = await page.screenshot({ type: 'jpeg', quality: 55, encoding: 'base64' });
+      return json(200, { screenshot: 'data:image/jpeg;base64,' + shot, width: 390, height: 844, title: await page.title().catch(() => ''), items: items.slice(0, 80), guess: { input: input?.n || null, send: send?.n || null }, ms: Date.now() - started }, cors);
+    }
+    const messages = (Array.isArray(body.messages) ? body.messages : []).map(m => String(m).slice(0, 8000)).filter(Boolean).slice(0, 4);
+    if (!messages.length) return json(400, { error: 'No message to send.' }, cors);
+    const out = await converse(page, clean, messages, { maxMs: Math.min(150000, Math.max(20000, Number(body.timeout) || 120000)) });
+    return json(200, { ...out, ms: Date.now() - started }, cors);
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (/\b429\b|rate limit|too many|browser time|limit exceeded|quota/i.test(msg)) return json(429, { error: "The free browser is busy or today's browser time (10 minutes a day) is used up. Try again in a minute, or tomorrow." }, cors);
+    return json(502, { error: msg.slice(0, 400) }, cors);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+  }
 }

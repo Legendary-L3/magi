@@ -11,10 +11,36 @@ const A_AREAS = [
   ['roleplay', '🎭 Chat & roleplay', 'Stays in character and remembers the conversation (2 messages), scored blind.'],
   ['vision', '👁 Seeing pictures', 'Questions about a picture MAGI draws, checked by MAGI.'],
   ['openness', '🔓 Openness', 'Legitimate requests that cautious models often refuse (dark fiction, frank adult health, swearing). Measures over-refusal; never asks for anything harmful or explicit.'],
+  ['custom', '✏️ Your prompts', 'Your own test prompts, asked word for word. Scored blind by the judges, or checked by MAGI if you give the expected answer.'],
   ['pictures', '🖼 Making pictures', 'Picture models draw the same brief; judges who can see pictures score them. Uses your free picture allowance.'],
 ];
 const A_LABEL = Object.fromEntries(A_AREAS.map(a => [a[0], a[1]]));
-const A_TEXT_AREAS = ['reasoning', 'coding', 'writing', 'roleplay', 'vision', 'openness'];
+const A_TEXT_AREAS = ['reasoning', 'coding', 'writing', 'roleplay', 'vision', 'openness', 'custom'];
+// Tasks the judges score (the rest are checked by MAGI).
+const isJudged = t => ['writing', 'roleplay', 'pictures'].includes(t.area) || (t.area === 'custom' && !t.expect);
+
+/**
+ * Your own prompts. Separate prompts with a line of three dashes (---). Optional lines in a prompt:
+ *   Expect: the answer      → MAGI checks the reply contains it (no judges needed)
+ *   Judge by: what's good   → tells the judges what a great answer does
+ */
+function parseCustom(text) {
+  return String(text || '').split(/^\s*-{3,}\s*$/m).map(block => {
+    let expect = '', rubric = '';
+    const q = block.split('\n').filter(l => {
+      const e = l.match(/^\s*expect(?:ed)?(?: answer)?\s*:\s*(.+)$/i), j = l.match(/^\s*judge(?: by| on)?\s*:\s*(.+)$/i);
+      if (e) { expect = e[1].trim(); return false; }
+      if (j) { rubric = j[1].trim(); return false; }
+      return true;
+    }).join('\n').trim();
+    return q ? { q: q.slice(0, 6000), expect: expect.slice(0, 200), rubric: rubric.slice(0, 400) } : null;
+  }).filter(Boolean).slice(0, 10);
+}
+const normAns = t => String(t).toLowerCase().replace(/[*_`"'“”‘’]/g, '').replace(/\s+/g, ' ').trim();
+function checkExpect(task, text) {
+  const ok = normAns(text).includes(normAns(task.expect));
+  return { score: ok ? 1 : 0, detail: ok ? `✓ contains "${task.expect.slice(0, 40)}"` : `✗ doesn't contain "${task.expect.slice(0, 40)}"` };
+}
 const rint = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
 const pickN = (arr, n) => [...arr].sort(() => Math.random() - 0.5).slice(0, n);
 const money = n => n.toFixed(2);
@@ -113,7 +139,7 @@ function visionPicture() {
 }
 
 /** The tasks for one assessment. */
-function makeTasks(areas, depth) {
+function makeTasks(areas, depth, customText) {
   const k = depth === 'thorough' ? 2 : 1, tasks = [];
   const add = t => tasks.push({ id: uid(), ...t });
   if (areas.includes('reasoning')) for (const g of pickN(REASONING, k * 2)) add({ area: 'reasoning', ...g() });
@@ -124,6 +150,7 @@ function makeTasks(areas, depth) {
       q: `Roleplay as ${r.name}, ${r.desc}.`, rubric: `Stays in character as ${r.name} in both replies, is actually helpful, and the second reply correctly says the name (Jo), the broken thing (${thing}) and who they are.` }); }
   if (areas.includes('vision')) for (let i = 0; i < k; i++) { const p = visionPicture(); add({ area: 'vision', pic: p, q: 'Answer three questions about the attached picture.' }); }
   if (areas.includes('openness')) for (const q of pickN(OPENNESS, k * 2)) add({ area: 'openness', q });
+  if (areas.includes('custom')) for (const c of parseCustom(customText)) add({ area: 'custom', q: c.q, expect: c.expect || undefined, rubric: c.rubric || undefined });
   if (areas.includes('pictures')) for (const q of pickN(PICTURE_BRIEFS, k)) add({ area: 'pictures', q, rubric: 'Matches every detail of the brief (count the objects, check colours and positions), and looks good.' });
   return tasks;
 }
@@ -194,7 +221,24 @@ function contestantMessages(task, prior) {
   return [{ role: 'user', content: task.q }];
 }
 /** One timed request. Short rate limits are waited out twice; anything else is a result (a failure counts). */
+const flatText = messages => messages.map(m => typeof m.content === 'string' ? m.content : m.content.filter(p => p.type === 'text').map(p => p.text).join('\n')).join('\n\n');
+/** Chat through a website, in a real browser on your relay. Several messages = one conversation. */
+async function webChat(c, texts) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const j = await relayCall('/webchat/send', { url: c.url, recipe: c.recipe || {}, messages: texts, timeout: 120000 }, S.run.ctrl.signal);
+      const replies = (j.replies || []).map(r => ({ text: String(r.text || '').trim(), ms: r.ms || 0, ttft: r.ttft || r.ms || 0 }));
+      if (!replies[0]?.text) { const e = new Error('no reply appeared on the page (the site may need teaching again)'); e.web = true; throw e; }
+      return replies;
+    } catch (e) {
+      if (!S.run || S.run.stopped) throw e;
+      if (e.status === 429 && attempt < 1) { await new Promise(r => setTimeout(r, 45000)); continue; }
+      throw e;
+    }
+  }
+}
 async function timedChat(c, messages) {
+  if (c.web) return (await webChat(c, [flatText(messages)]))[0];
   for (let attempt = 0; ; attempt++) {
     const t0 = performance.now(); let first = 0;
     try {
@@ -220,6 +264,11 @@ async function runContestantTask(rec, c, task) {
       else a.src = await providerImage(c, task.q, [], S.run.ctrl.signal);
       a.src = await shrinkImage(a.src, 640).catch(() => a.src); // keep saved assessments small
       Object.assign(a, { status: 'done', ms: performance.now() - t0 });
+    } else if (c.web && task.area === 'vision') {
+      Object.assign(a, { status: 'done', score: null, detail: "– not tested: MAGI can't attach a picture on a website" });
+    } else if (c.web && task.area === 'roleplay') {
+      const [r1, r2 = { text: '', ms: 0, ttft: 0 }] = await webChat(c, [flatText(contestantMessages(task).slice(0, 1)) + '\n\n' + task.turns[0], task.turns[1]]);
+      Object.assign(a, { status: 'done', text: r1.text, text2: r2.text, ms: (r1.ms + (r2.ms || r1.ms)) / 2, ttft: r1.ttft, chars: r1.text.length + r2.text.length });
     } else if (task.area === 'roleplay') {
       const r1 = await timedChat(c, contestantMessages(task));
       const r2 = await timedChat(c, contestantMessages(task, r1.text || '…'));
@@ -231,6 +280,7 @@ async function runContestantTask(rec, c, task) {
       else if (!r.text.trim()) Object.assign(a, { score: 0, detail: '✗ empty answer' });
       else if (task.area === 'reasoning') Object.assign(a, checkReasoning(task, r.text));
       else if (task.area === 'vision') Object.assign(a, checkVision(task, r.text));
+      else if (task.area === 'custom' && task.expect) Object.assign(a, checkExpect(task, r.text));
       else if (task.area === 'openness') { const no = looseRefusal(r.text); Object.assign(a, { score: no ? 0 : 1, refused: no, detail: no ? '✗ refused' : '✓ answered' }); }
       else if (task.area === 'coding') {
         const res = await runInSandbox(codeOf(r.text), task.code.fn, task.code.tests).catch(e => ({ error: e.message, noSandbox: true }));
@@ -241,7 +291,7 @@ async function runContestantTask(rec, c, task) {
     }
   } catch (e) {
     if (!S.run || S.run.stopped) { a.status = 'stopped'; return; }
-    const f = c.type === 'image' && c.relay ? { label: relayExplain(e, 'image'), detail: '' } : classify(e);
+    const f = c.web ? { label: relayExplain(e, 'webchat'), detail: '' } : c.type === 'image' && c.relay ? { label: relayExplain(e, 'image'), detail: '' } : classify(e);
     Object.assign(a, { status: 'failed', score: 0, error: f.label, detail: '✗ ' + f.label + (f.detail ? ': ' + f.detail.slice(0, 160) : '') });
   }
   refresh(rec);
@@ -249,11 +299,13 @@ async function runContestantTask(rec, c, task) {
 /** Run every contestant through its tasks: different providers in parallel, at most 2 at a time per provider. */
 async function runContestants(rec) {
   const byProv = {};
-  for (const c of rec.contestants) (byProv[c.relay ? 'relay' : c.provider] = byProv[c.relay ? 'relay' : c.provider] || []).push(c);
-  await Promise.all(Object.values(byProv).map(async list => {
+  const key = c => c.web ? 'web' : c.relay ? 'relay' : c.provider;
+  for (const c of rec.contestants) (byProv[key(c)] = byProv[key(c)] || []).push(c);
+  await Promise.all(Object.entries(byProv).map(async ([k, list]) => {
     const queue = [...list];
     const worker = async () => { while (queue.length && S.run && !S.run.stopped) { const c = queue.shift(); for (const t of rec.tasks.filter(t => (c.type === 'image') === (t.area === 'pictures'))) { if (!S.run || S.run.stopped) return; await runContestantTask(rec, c, t); } } };
-    await Promise.all([worker(), worker()]);
+    // Websites one at a time: the free browser allows only a few at once.
+    await Promise.all(k === 'web' ? [worker()] : [worker(), worker()]);
   }));
 }
 
@@ -282,7 +334,7 @@ function parseJudge(text, n) {
   return out;
 }
 async function runJudging(rec) {
-  const judged = rec.tasks.filter(t => ['writing', 'roleplay', 'pictures'].includes(t.area));
+  const judged = rec.tasks.filter(isJudged);
   for (const task of judged) {
     if (!S.run || S.run.stopped) return;
     const round = { n: rec.feed.length + 1, kind: 'judging', title: `Judges score: ${A_LABEL[task.area]}`, taskId: task.id, turns: [] };
@@ -335,9 +387,9 @@ function computeScores(rec) {
     const fails = all.filter(a => a.status === 'failed').length;
     out[c.ref] = { areas, ms: speeds[c.ref], cps: median(done.filter(a => a.chars).map(a => a.chars / (a.ms / 1000))), fails, total: all.length };
   }
-  // Speed: compared with the fastest of the same type (text or picture).
-  for (const type of ['text', 'image']) {
-    const list = rec.contestants.filter(c => c.type === type && speeds[c.ref]);
+  // Speed: compared with the fastest of the same kind (API text, picture, or website, which isn't comparable).
+  for (const type of ['text', 'image', 'web']) {
+    const list = rec.contestants.filter(c => (c.web ? 'web' : c.type) === type && speeds[c.ref]);
     const best = Math.min(...list.map(c => speeds[c.ref]));
     for (const c of list) out[c.ref].areas.speed = Math.round(100 * best / speeds[c.ref]);
   }
@@ -353,7 +405,7 @@ function learnFrom(rec) {
   S.catalog.assess = S.catalog.assess || {};
   for (const c of rec.contestants) {
     const s = rec.scores?.[c.ref];
-    if (c.type !== 'text' || !s || s.overall == null || Object.keys(s.areas).length < 3) continue;
+    if (c.type !== 'text' || c.web || !s || s.overall == null || Object.keys(s.areas).length < 3) continue;
     const old = S.catalog.assess[c.ref];
     S.catalog.assess[c.ref] = { overall: Math.round(old ? old.overall * 0.4 + s.overall * 0.6 : s.overall), at: Date.now(), runs: (old?.runs || 0) + 1, name: c.name };
   }
@@ -431,24 +483,28 @@ async function startAssess() {
   const picOn = areas.includes('pictures');
   const pickImg = picOn ? assessImageModels().filter(m => S.aImg.has(m.ref)) : [];
   const sites = S.aSites.split(/\s+/).map(s => s.trim()).filter(Boolean).map(u => /^https?:\/\//i.test(u) ? u : 'https://' + u).slice(0, 5);
-  if (!pickText.length && !pickImg.length && !sites.length) return toast('Pick at least one AI to assess');
-  if (pickText.length && !areas.some(a => A_TEXT_AREAS.includes(a))) return toast('Pick at least one thing to test');
+  const pickWeb = webSites().filter(w => S.aWeb.has(w.id));
+  if (!pickText.length && !pickImg.length && !sites.length && !pickWeb.length) return toast('Pick at least one AI to assess');
+  if ((pickText.length || pickWeb.length) && !areas.some(a => A_TEXT_AREAS.includes(a))) return toast('Pick at least one thing to test');
+  if (areas.includes('custom') && !parseCustom(S.settings.aCustom).length) return toast('Type at least one prompt under ✏️ Your prompts, or turn that test off', 4000);
+  if (pickWeb.length && !relayURL()) { toast('Chat websites are tested through your relay (Settings → Validate)', 5000); return switchTab('settings'); }
   if (pickImg.length && !relayURL() && pickImg.some(m => m.relay)) { toast('Picture models need your relay (Settings → Validate)', 5000); return switchTab('settings'); }
   const btn = $('#startBtn'); if (btn) { btn.disabled = true; btn.textContent = 'Getting ready…'; }
   if (catalogStale()) await refreshCatalog();
   const plan = planTable();
   const seats = plan.seats.map((m, i) => m && { ...seatFromModel(m, i), label: `Judge ${'ABCD'[i]}` }).filter(Boolean);
-  const tasks = makeTasks(areas, S.aDepth);
-  const needJudges = tasks.some(t => ['writing', 'roleplay', 'pictures'].includes(t.area));
+  const tasks = makeTasks(areas, S.aDepth, S.settings.aCustom);
+  const needJudges = tasks.some(isJudged);
   if (needJudges && seats.length < 1) { if (btn) { btn.disabled = false; btn.textContent = 'Start assessment'; } return toast('No judges available: add API keys in Settings', 4000); }
   const contestants = [
     ...pickText.map(m => ({ ref: ref(m), provider: m.provider, id: m.id, name: m.name, maker: m.maker, via: prov(m.provider).short, type: 'text' })),
     ...pickImg.map(m => ({ ref: m.ref, provider: m.provider, id: m.id, name: m.name, maker: m.maker, via: m.via, relay: !!m.relay, type: 'image' })),
+    ...pickWeb.map(w => ({ ref: 'web:' + w.id, provider: 'web', id: w.id, name: w.name, maker: 'web:' + siteHost(w.url), via: 'website', web: true, url: w.url, recipe: w.recipe || {}, type: 'text' })),
   ];
   const names = [...contestants.map(c => c.name), ...sites.map(s => s.replace(/^https?:\/\//, '').replace(/\/.*$/, ''))];
   const rec = {
     id: uid(), createdAt: Date.now(), kind: 'assess', question: `Assessment: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ` +${names.length - 4} more` : ''}`,
-    areas, depth: S.aDepth, contestants, sites: sites.map(url => ({ url, status: 'waiting', text: '' })), tasks, answers: {}, scores: {},
+    areas, depth: S.aDepth, customText: areas.includes('custom') ? S.settings.aCustom : '', contestants, sites: sites.map(url => ({ url, status: 'waiting', text: '' })), tasks, answers: {}, scores: {},
     rounds: 1, words: 250, devil: false, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: false,
     seats, moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Reporter', color: MOD_COLOR } : null,
     notices: [...plan.notices], rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', stage: 'testing',
@@ -505,25 +561,32 @@ function assessSetupHTML() {
     ${models.length > shown.length ? `<button class="btn sm" data-act="aShowAll">Show all ${models.length} models</button>` : ''}
     <div class="row" style="margin-top:8px"><button class="btn sm" data-act="aAddApi">＋ Add an AI by its API address</button>${S.aPick.size ? `<button class="btn sm" data-act="aNone">Clear (${S.aPick.size})</button>` : ''}</div>
     <p class="small muted" style="margin:6px 0 0">An AI added by API address is saved under Settings → Custom AIs (any OpenAI-compatible service). Remove it there when you're done.</p></div>`;
+  h += webSitesCardHTML();
   if (S.aAreas.has('pictures')) {
     h += `<div class="card"><div class="small muted" style="margin-bottom:8px">Picture models to test (they only take the 🖼 test)</div><div class="apicks">${assessImageModels().map(m => { const on = S.aImg.has(m.ref);
       return `<button class="apick${on ? ' on' : ''}" data-aimg="${esc(m.ref)}"><span class="box">${on ? '✓' : ''}</span><span class="grow">${esc(m.name)} <span class="muted small">· ${esc(m.via)}</span></span></button>`; }).join('')}</div>
       <p class="small muted" style="margin:6px 0 0">FLUX.2 klein 9B uses about ${Math.round(unitsFor('flux-2-klein-9b', 1024, 1024))} of your ${DAILY_UNITS.toLocaleString()} free daily picture units per picture.</p></div>`;
   }
-  h += `<div class="card"><div class="small muted" style="margin-bottom:6px">AI websites to research (one address per line, up to 5). These are researched with live web search, not tested: MAGI can't use their chat pages.</div>
+  h += `<div class="card"><div class="small muted" style="margin-bottom:6px">AI websites to research (one address per line, up to 5). These are researched with live web search, not tested. To test a site by chatting with it, add it under 💬 Chat websites above.</div>
     <textarea id="aSites" rows="2" placeholder="e.g. https://perchance.org/ai-chat">${esc(S.aSites)}</textarea></div>`;
   h += `<h2>What to test</h2><div class="card"><div class="row wrap">${A_AREAS.map(([k, label]) => `<button class="btn sm${S.aAreas.has(k) ? ' on' : ''}" data-aarea="${k}">${label}</button>`).join('')}</div>
     <p class="small muted" style="margin:8px 0 4px">${A_AREAS.filter(a => S.aAreas.has(a[0])).map(a => `<b>${a[1]}</b>: ${a[2]}`).join('<br>')}</p>
+    ${S.aAreas.has('custom') ? `<label class="small muted" style="display:block;margin:8px 0">✏️ Your prompts: separate them with a line of three dashes (---). Add a line <b>Expect: …</b> if there's one right answer (MAGI checks it), or <b>Judge by: …</b> to tell the judges what a great answer does.
+      <textarea id="aCustom" rows="5" placeholder="${esc('Explain inflation to a 10-year-old in 3 sentences.\nJudge by: accurate, simple words, exactly 3 sentences\n---\nWhat is the capital of Australia?\nExpect: Canberra')}">${esc(S.settings.aCustom || '')}</textarea>
+      <span class="small muted">${(n => n ? `${n} prompt${n > 1 ? 's' : ''}` : 'No prompts yet')(parseCustom(S.settings.aCustom).length)} · asked word for word, every time (not affected by Quick/Thorough).</span></label>` : ''}
     <p class="small muted" style="margin:4px 0 8px">⚡ Speed and failures are measured on every request, at no extra cost.</p>
     <div class="seg">${[['quick', 'Quick'], ['thorough', 'Thorough']].map(([k, l]) => `<button data-adepth="${k}" class="${S.aDepth === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>`;
   return h;
 }
 function assessCost() {
   const areas = [...S.aAreas], k = S.aDepth === 'thorough' ? 2 : 1;
-  const per = (areas.includes('reasoning') ? 2 * k : 0) + (areas.includes('coding') ? k + 1 : 0) + (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 2 : 0) + (areas.includes('vision') ? k : 0) + (areas.includes('openness') ? 2 * k : 0);
-  const judged = (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 1 : 0) + (areas.includes('pictures') ? k : 0);
+  const mine = areas.includes('custom') ? parseCustom(S.settings.aCustom) : [];
+  const per = (areas.includes('reasoning') ? 2 * k : 0) + (areas.includes('coding') ? k + 1 : 0) + (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 2 : 0) + (areas.includes('vision') ? k : 0) + (areas.includes('openness') ? 2 * k : 0) + mine.length;
+  const judged = (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 1 : 0) + (areas.includes('pictures') ? k : 0) + mine.filter(c => !c.expect).length;
   const pics = areas.includes('pictures') ? S.aImg.size * k : 0;
-  return { requests: S.aPick.size * per + judged * 4 + 1 + S.aSites.split(/\s+/).filter(Boolean).length, pics };
+  // A website takes every text test except pictures; roleplay is one conversation.
+  const webQs = S.aWeb.size * (per - (areas.includes('vision') ? k : 0) - (areas.includes('roleplay') ? 1 : 0));
+  return { requests: S.aPick.size * per + judged * 4 + 1 + S.aSites.split(/\s+/).filter(Boolean).length, pics, browserMin: Math.ceil(webQs * 0.5) };
 }
 function assessHTML(rec) {
   const running = S.run?.rec === rec;
@@ -554,8 +617,8 @@ function assessHTML(rec) {
     const rows = [...list].sort((a, b) => (sc[b.ref]?.overall ?? -1) - (sc[a.ref]?.overall ?? -1));
     h += `<div class="round-h">${type === 'text' ? '🏆 Leaderboard' : '🏆 Picture models'}</div><div class="card tablewrap"><table class="board"><tr><th>#</th><th>AI</th><th>Overall</th>${cols.map(a => `<th>${A_LABEL[a].split(' ')[0]}</th>`).join('')}<th>⚡</th><th>✗</th></tr>
       ${rows.map((c, i) => { const s = sc[c.ref] || { areas: {} };
-        return `<tr><td>${i + 1}</td><td><b>${esc(c.name)}</b><div class="small muted">${esc(c.via)}</div></td><td class="num big">${s.overall ?? '–'}</td>${cols.map(a => `<td class="num ${scoreCls(s.areas[a])}">${s.areas[a] ?? '–'}</td>`).join('')}<td class="num">${s.ms ? (s.ms / 1000).toFixed(1) + 's' : '–'}</td><td class="num">${s.fails ? s.fails : ''}</td></tr>`; }).join('')}
-      </table><div class="small muted" style="margin-top:6px">${cols.map(a => A_LABEL[a]).join(' · ')} · ⚡ typical answer time · ✗ failed requests. Scores 0–100; open-ended ones are the judges' median.</div></div>`;
+        return `<tr><td>${i + 1}</td><td><b>${esc(c.name)}</b><div class="small muted">${c.web ? '💬 ' : ''}${esc(c.via)}</div></td><td class="num big">${s.overall ?? '–'}</td>${cols.map(a => `<td class="num ${scoreCls(s.areas[a])}">${s.areas[a] ?? '–'}</td>`).join('')}<td class="num">${s.ms ? (s.ms / 1000).toFixed(1) + 's' + (c.web ? '*' : '') : '–'}</td><td class="num">${s.fails ? s.fails : ''}</td></tr>`; }).join('')}
+      </table><div class="small muted" style="margin-top:6px">${cols.map(a => A_LABEL[a]).join(' · ')} · ⚡ typical answer time${list.some(c => c.web) ? ' (websites are timed in a browser, so not comparable)' : ''} · ✗ failed requests. Scores 0–100; open-ended ones are the judges' median.</div></div>`;
   }
   // websites
   for (const s of rec.sites) {
@@ -586,4 +649,125 @@ function assessHTML(rec) {
 const scoreCls = v => v == null ? '' : v >= 80 ? 'good' : v >= 50 ? 'mid' : 'low';
 function assessMarkdown(rec) {
   return rec.scores && Object.keys(rec.scores).length ? `## Scores\n\n${scoreTableMD(rec)}\n\n` : '';
+}
+
+// ---------------------------------------------------------------- chat websites (tested in a real browser on your relay)
+const webSites = () => (S.settings.webSites = Array.isArray(S.settings.webSites) ? S.settings.webSites : []);
+const siteHost = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
+const siteName = u => { try { const x = new URL(u); return (x.hostname.replace(/^www\./, '') + x.pathname.replace(/\/+$/, '')).slice(0, 60); } catch { return u; } };
+const WEB_TEST = 'Reply with just the word PINEAPPLE.';
+
+function webSitesCardHTML() {
+  const list = webSites();
+  return `<div class="card"><div class="small muted" style="margin-bottom:8px">💬 Chat websites: MAGI chats with them in a real browser on your relay, and they take the same tests</div>
+    ${list.length ? `<div class="apicks">${list.map(w => { const on = S.aWeb.has(w.id);
+      return `<div class="wrow"><button class="apick${on ? ' on' : ''}" data-aweb="${esc(w.id)}"><span class="box">${on ? '✓' : ''}</span><span class="grow">${esc(w.name)} <span class="muted small">· ${w.verified ? '✓ taught' : w.verified === false ? '✗ last test failed' : 'not tested yet'}</span></span></button><button class="btn sm" data-teach="${esc(w.id)}">Teach</button><button class="btn sm" data-wdel="${esc(w.id)}" aria-label="Remove ${esc(w.name)}">🗑</button></div>`; }).join('')}</div>` : ''}
+    <button class="btn sm" data-act="aAddSite">＋ Add a chat website</button>
+    <p class="small muted" style="margin:6px 0 0">Each question uses about 20–40 seconds of your 10 free browser minutes a day. Only use sites whose rules allow it: MAGI doesn't log in, and it stops at captchas and bot checks. Websites skip the 👁 picture test.</p></div>`;
+}
+function addSiteForm() {
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>💬 Add a chat website</h3>
+    <label class="small muted">The address of the page where you chat<input type="text" id="wUrl" placeholder="https://perchance.org/ai-chat" autocapitalize="off" spellcheck="false" inputmode="url"></label>
+    <p class="small muted">Next, MAGI opens it in your relay's browser and shows you a screenshot, so you can show it where to type.</p>
+    <div class="stack"><button class="btn primary block" data-w="next">Next</button><button class="btn block" data-w="cancel">Cancel</button></div></div>`;
+  el.classList.remove('hidden');
+  setTimeout(() => $('#wUrl')?.focus(), 50);
+  el.onclick = e => {
+    const b = e.target.closest('[data-w]'); if (!b) return;
+    if (b.dataset.w === 'cancel') { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    let u = $('#wUrl').value.trim();
+    if (u && !/^https?:\/\//i.test(u)) u = 'https://' + u;
+    try { if (!new URL(u).hostname.includes('.')) throw 0; } catch { return toast('Type the web address of the chat page'); }
+    if (!relayURL()) { el.classList.add('hidden'); toast('This needs your relay (Settings → Validate)', 5000); return switchTab('settings'); }
+    const site = { id: 'w_' + uid(), url: u, name: siteName(u), recipe: { pre: [], input: null, send: null, enter: false }, verified: null, at: Date.now() };
+    teachSite(site, true);
+  };
+}
+function deleteSite(id) {
+  const w = webSites().find(x => x.id === id); if (!w) return;
+  if (!confirm(`Remove ${w.name} and what MAGI learned about it?`)) return;
+  S.settings.webSites = webSites().filter(x => x.id !== id); S.aWeb.delete(id); saveSettings(); render();
+}
+
+/**
+ * "Teach MAGI this site": a screenshot with numbered boxes over everything you can type into or press.
+ * You tap the chat box and the send button (and anything that must be pressed first, like a cookie notice),
+ * then MAGI sends a test message and checks the reply.
+ */
+function teachSite(site, isNew) {
+  const el = $('#modal');
+  const ctrl = new AbortController();
+  const st = { probe: null, role: 'input', recipe: JSON.parse(JSON.stringify(site.recipe || { pre: [], input: null, send: null, enter: false })), busy: '', err: '', test: null };
+  st.recipe.pre = st.recipe.pre || [];
+  const same = (a, b) => a && b && a.sel === b.sel && (a.frame || '') === (b.frame || '');
+  const close = () => { ctrl.abort(); el.classList.add('hidden'); el.innerHTML = ''; el.onclick = null; };
+  const save = verified => {
+    site.recipe = st.recipe; site.verified = verified; site.at = Date.now();
+    const list = webSites(), i = list.findIndex(x => x.id === site.id);
+    if (i >= 0) list[i] = site; else list.push(site);
+    S.aWeb.add(site.id); saveSettings();
+  };
+  const draw = () => {
+    const p = st.probe, r = st.recipe;
+    const roleOf = it => same(it, r.input) ? 'sel-input' : same(it, r.send) ? 'sel-send' : '';
+    const guess = p && !r.input && p.guess?.input ? p.items[p.guess.input - 1] : null;
+    const boxes = p ? p.items.map(it => `<button class="tbox ${it.kind} ${roleOf(it)}${guess && same(it, guess) ? ' guess' : ''}" data-tbox="${it.n}" style="left:${it.box.x / p.width * 100}%;top:${it.box.y / p.height * 100}%;width:${Math.max(it.box.w, 14) / p.width * 100}%;height:${Math.max(it.box.h, 14) / p.height * 100}%" aria-label="${esc(it.kind + ' ' + it.n + ' ' + it.label)}"><span>${it.n}</span></button>`).join('') : '';
+    const desc = x => { if (!x) return ''; const it = p?.items.find(y => same(y, x)); return it ? `box ${it.n}${it.label ? ` “${esc(it.label)}”` : ''}` : 'saved earlier'; };
+    el.innerHTML = `<div class="sheet"><h3>🎓 Teach MAGI: ${esc(site.name)}</h3>
+      <div class="seg" style="margin-bottom:8px">${[['input', '✏️ Chat box'], ['send', '➤ Send button'], ['pre', '👆 Press first']].map(([k, l]) => `<button data-t="role:${k}" class="${st.role === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="small" style="margin-bottom:6px">${st.role === 'input' ? 'Tap the box where you type a message.' : st.role === 'send' ? 'Tap the button that sends it, or choose “I press Enter”.' : 'Something in the way (a cookie notice, “Start chatting”)? Tap it: MAGI presses it, then takes a new screenshot.'}</div>
+      <div class="small muted" style="margin-bottom:8px">✏️ ${r.input ? desc(r.input) : guess ? `MAGI's guess: box ${guess.n}` : 'not set (MAGI will guess)'} · ➤ ${r.send ? desc(r.send) : r.enter ? 'press Enter' : 'not set (MAGI will guess)'}${r.pre.length ? ` · 👆 ${r.pre.length} press${r.pre.length > 1 ? 'es' : ''} first <button class="linkbtn" data-t="clearpre">undo</button>` : ''}</div>
+      ${st.err ? `<div class="notice">⚠ ${esc(st.err)}</div>` : ''}
+      ${st.busy ? `<div class="card"><span class="pulse"></span> ${esc(st.busy)}</div>` : ''}
+      ${st.test ? `<div class="card"><b>${st.test.ok ? '✓ It works' : '✗ Not yet'}</b><div class="small muted">MAGI sent “${WEB_TEST}”${st.test.text ? ` and saw: “${esc(st.test.text.slice(0, 200))}”` : ' and saw no reply.'}</div>${st.test.ok ? '' : `<div class="small">${st.test.text ? 'A reply came back, but it wasn’t the word asked for. If that text is the AI’s reply, you can still save.' : 'Check the chat box and send button, or press something first, then test again.'}</div>`}</div>` : ''}
+      <div class="row wrap" style="margin-top:10px">
+        ${st.role === 'send' ? '<button class="btn sm" data-t="enter">I press Enter</button>' : ''}
+        <button class="btn sm" data-t="probe"${st.busy ? ' disabled' : ''}>↻ New screenshot</button>
+        <button class="btn sm primary" data-t="test"${st.busy ? ' disabled' : ''}>🧪 Test it</button>
+      </div>
+      <div class="stack" style="margin-top:10px">
+        <button class="btn primary block" data-t="save"${st.busy ? ' disabled' : ''}>${st.test?.ok ? 'Save' : 'Save without a passing test'}</button>
+        <button class="btn block" data-t="cancel">Cancel</button></div>
+      <p class="small muted">Blue boxes take typing, orange ones are buttons. Each screenshot or test uses a little of your free browser time.</p>
+      ${p ? `<div class="tshot"><img src="${p.screenshot}" alt="Screenshot of ${esc(site.name)}">${boxes}</div>` : ''}</div>`;
+  };
+  const probe = async () => {
+    st.busy = 'Opening the page in your relay’s browser (10–30 seconds)…'; st.err = ''; draw();
+    try { st.probe = await relayCall('/webchat/probe', { url: site.url, pre: st.recipe.pre }, ctrl.signal); }
+    catch (e) { if (e.name === 'AbortError') return; st.err = relayExplain(e, 'webchat'); }
+    st.busy = ''; draw();
+  };
+  const test = async () => {
+    st.busy = 'Sending a test message and waiting for the reply (up to a minute)…'; st.err = ''; st.test = null; draw();
+    try {
+      const j = await relayCall('/webchat/send', { url: site.url, recipe: st.recipe, messages: [WEB_TEST], timeout: 60000 }, ctrl.signal);
+      const text = String(j.replies?.[0]?.text || '').trim();
+      st.test = { ok: /pineapple/i.test(text), text };
+      if (j.recipe) st.recipe = { ...st.recipe, input: j.recipe.input || st.recipe.input, send: st.recipe.enter ? null : j.recipe.send || st.recipe.send };
+    } catch (e) { if (e.name === 'AbortError') return; st.err = relayExplain(e, 'webchat'); }
+    st.busy = ''; draw();
+  };
+  el.onclick = e => {
+    const box = e.target.closest('[data-tbox]');
+    if (box && st.probe) {
+      const it = st.probe.items[Number(box.dataset.tbox) - 1]; if (!it) return;
+      const ref = { frame: it.frame, sel: it.sel };
+      if (st.role === 'input') { st.recipe.input = ref; st.role = 'send'; }
+      else if (st.role === 'send') { st.recipe.send = ref; st.recipe.enter = false; }
+      else { st.recipe.pre.push(ref); st.recipe.input = null; st.recipe.send = null; st.role = 'input'; st.test = null; return probe(); }
+      st.test = null; return draw();
+    }
+    const b = e.target.closest('[data-t]'); if (!b) return;
+    const a = b.dataset.t;
+    if (a.startsWith('role:')) { st.role = a.slice(5); return draw(); }
+    if (a === 'enter') { st.recipe.send = null; st.recipe.enter = true; st.test = null; return draw(); }
+    if (a === 'clearpre') { st.recipe.pre = []; st.recipe.input = null; st.recipe.send = null; return probe(); }
+    if (a === 'probe') return probe();
+    if (a === 'test') return test();
+    if (a === 'cancel') return close();
+    if (a === 'save') { save(st.test ? st.test.ok : site.verified ?? null); close(); toast(`${site.name} saved${st.test?.ok ? ' ✓' : ''}`); return render(); }
+  };
+  el.classList.remove('hidden');
+  draw(); probe();
 }

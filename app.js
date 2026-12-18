@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.44';
+const APP_VERSION = '1.45';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -62,6 +62,8 @@ const DEFAULTS = {
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
   seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false, tailor: true,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
+  webSites: [], // ⚖️ chat websites MAGI was taught: [{ id, url, name, recipe: { pre, input, send, enter }, verified }]
+  aCustom: '', // ⚖️ your own test prompts
 };
 // Used if GitHub's model list can't be loaded.
 const GITHUB_FALLBACK = [
@@ -208,7 +210,7 @@ const S = {
   capOpts: null,     // last caption settings
   repoPick: null,    // 📂 the repository the next debate or build is about { repo, branch, paths, files }
   repoLoading: null,
-  aPick: new Set(), aImg: new Set(), aSites: '', aDepth: 'quick', aShowAll: false, // ⚖️ Assess
+  aPick: new Set(), aImg: new Set(), aWeb: new Set(), aSites: '', aDepth: 'quick', aShowAll: false, // ⚖️ Assess
   aAreas: new Set(['reasoning', 'coding', 'writing', 'roleplay', 'vision', 'openness']),
   history: [],
   lastHidden: 0,
@@ -1986,6 +1988,8 @@ async function relayCall(path, body, signal) {
 function relayExplain(e, what) {
   if (e.name === 'AbortError') return 'stopped';
   if (e.status === 404) return 'your relay is an older version. Update it: paste the new worker.js (Settings → Validate → guide).';
+  if (e.status === 501 && what === 'webchat') return 'website chat is not set up on your relay yet (guide, step 7).';
+  if (e.status === 404 && what === 'webchat') return 'your relay is an older version without website chat. Update it (guide, step 7).';
   if (e.status === 501) return what === 'image' ? 'making pictures is not set up on your relay yet (guide, step 6).' : 'screenshots are not set up on your relay yet (guide, step 5).';
   if (e.status === 403 && /only works for the MAGI/i.test(e.message)) return 'your relay refused MAGI (check ALLOWED_ORIGINS in worker.js).';
   if (e instanceof TypeError) return "couldn't reach your relay. Check its address in Settings.";
@@ -1996,9 +2000,9 @@ async function relayCheck() {
   toast('Checking relay…');
   try {
     const j = await relayCall('/status');
-    S.settings.relayInfo = { at: Date.now(), version: j.version, render: !!j.render, image: !!j.image };
-    const missing = [!j.render && 'screenshots (guide step 5)', !j.image && 'pictures (guide step 6)'].filter(Boolean);
-    toast(`Relay ready: page checks ✓${j.render ? ' screenshots ✓' : ''}${j.image ? ' pictures ✓' : ''}${missing.length ? '. Not set up yet: ' + missing.join(', ') + '.' : ''}`, 6000);
+    S.settings.relayInfo = { at: Date.now(), version: j.version, render: !!j.render, image: !!j.image, webchat: !!j.webchat };
+    const missing = [!j.render && 'screenshots (guide step 5)', !j.image && 'pictures (guide step 6)', !j.webchat && 'website chat (guide step 7)'].filter(Boolean);
+    toast(`Relay ready: page checks ✓${j.render ? ' screenshots ✓' : ''}${j.image ? ' pictures ✓' : ''}${j.webchat ? ' website chat ✓' : ''}${missing.length ? '. Not set up yet: ' + missing.join(', ') + '.' : ''}`, 6000);
   } catch (e) {
     S.settings.relayInfo = { at: Date.now(), version: e.status === 404 ? 1 : 0, error: relayExplain(e) };
     toast('Relay: ' + relayExplain(e), 7000);
@@ -2009,7 +2013,7 @@ function relayStatusHTML() {
   const r = S.settings.relayInfo;
   if (!relayURL()) return '<span class="muted">Not set up</span>';
   if (!r) return '<span class="muted">Not checked yet</span>';
-  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'} ${r.image ? '<span class="ok">✓ Pictures</span>' : '<span class="err">✗ Pictures</span>'}`;
+  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'} ${r.image ? '<span class="ok">✓ Pictures</span>' : '<span class="err">✗ Pictures</span>'} ${r.webchat ? '<span class="ok">✓ Website chat</span>' : '<span class="err">✗ Website chat</span>'}`;
   if (r.version === 1) return '<span class="err">Needs updating</span>';
   return `<span class="err">✗ ${esc(r.error || 'Not reachable')}</span>`;
 }
@@ -3839,7 +3843,7 @@ function setupHTML() {
       ${val || cre || asx ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
     </div>
     <button id="startBtn" class="btn primary block" data-act="${build ? 'buildNew' : val ? 'validateNew' : cre ? 'createNew' : asx ? 'assessNew' : 'start'}"${S.run ? ' disabled' : ''}>${build ? 'Start build' : val ? 'Start validation' : cre ? 'Start creating' : asx ? 'Start assessment' : 'Start debate'}</button>
-    <p class="small muted" style="text-align:center">${asx ? (c => `About ${c.requests} free requests${c.pics ? ` + ${c.pics} pictures` : ''}`)(assessCost()) : cre
+    <p class="small muted" style="text-align:center">${asx ? (c => `About ${c.requests} free requests${c.pics ? ` + ${c.pics} pictures` : ''}${c.browserMin ? ` + about ${c.browserMin} of 10 daily browser minutes` : ''}`)(assessCost()) : cre
       ? `About ${plan.seats.filter(Boolean).length * 2 + 3} free requests + ${S.cQuality === 'best' ? 5 : 4} pictures`
       : `About ${plan.seats.filter(Boolean).length * (build ? Math.max(1, st.rounds - 1) + 1 : st.rounds) + 1 + (st.factCheck && !val ? 1 : 0)} free requests${val ? ' + 1 screenshot' : ''}`} · keep MAGI open while it runs</p>`;
   return h;
@@ -4243,6 +4247,12 @@ document.addEventListener('click', async e => {
   if (ai) { const r = ai.dataset.aimg; S.aImg.has(r) ? S.aImg.delete(r) : S.aImg.add(r); return render(); }
   const aa = t.closest('[data-aarea]');
   if (aa) { const k = aa.dataset.aarea; S.aAreas.has(k) ? S.aAreas.delete(k) : S.aAreas.add(k); return render(); }
+  const aw = t.closest('[data-aweb]');
+  if (aw) { const r = aw.dataset.aweb; S.aWeb.has(r) ? S.aWeb.delete(r) : S.aWeb.add(r); return render(); }
+  const tch = t.closest('[data-teach]');
+  if (tch) { const w = webSites().find(x => x.id === tch.dataset.teach); if (w) teachSite(w); return; }
+  const wdel = t.closest('[data-wdel]');
+  if (wdel) return deleteSite(wdel.dataset.wdel);
   const ad = t.closest('[data-adepth]');
   if (ad) { S.aDepth = ad.dataset.adepth; return render(); }
   const hdel = t.closest('[data-hdel]');
@@ -4358,6 +4368,7 @@ document.addEventListener('click', async e => {
   if (act === 'aShowAll') { S.aShowAll = true; return render(); }
   if (act === 'aNone') { S.aPick.clear(); return render(); }
   if (act === 'aAddApi') return customForm();
+  if (act === 'aAddSite') return addSiteForm();
   if (act === 'imgAgain') return anotherVersion(cur);
   if (act === 'captions') return captionModal(cur);
   if (act === 'personaNew') return personaModal();
@@ -4410,7 +4421,8 @@ document.addEventListener('click', async e => {
     S.mode = c.kind || 'debate';
     if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
     else if (c.kind === 'assess') {
-      S.aPick = new Set(c.contestants.filter(x => x.type === 'text').map(x => x.ref)); S.aImg = new Set(c.contestants.filter(x => x.type === 'image').map(x => x.ref));
+      S.aPick = new Set(c.contestants.filter(x => x.type === 'text' && !x.web).map(x => x.ref)); S.aWeb = new Set(c.contestants.filter(x => x.web && webSites().some(w => w.id === x.id)).map(x => x.id));
+      if (c.customText) S.settings.aCustom = c.customText; S.aImg = new Set(c.contestants.filter(x => x.type === 'image').map(x => x.ref));
       S.aAreas = new Set(c.areas); S.aDepth = c.depth; S.aSites = c.sites.map(x => x.url).join('\n');
     }
     else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
@@ -4451,6 +4463,7 @@ document.addEventListener('input', e => {
   if (e.target.id === 'buildQ') S.buildDraft = e.target.value;
   if (e.target.id === 'vUrl') S.vUrl = e.target.value;
   if (e.target.id === 'aSites') S.aSites = e.target.value;
+  if (e.target.id === 'aCustom') { S.settings.aCustom = e.target.value; saveSettings(); }
 });
 document.addEventListener('change', async e => {
   const t = e.target;

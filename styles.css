@@ -315,3 +315,15 @@ img.aimg.small { max-width: 160px; }
 table.board { font-size: 13px; }
 table.board td:nth-child(2) { min-width: 104px; }
 table.board td, table.board th { padding-left: 3px; padding-right: 3px; }
+/* ⚖️ chat websites and the teach screen */
+.wrow { display: flex; gap: 6px; align-items: stretch; }
+.wrow .apick { flex: 1; }
+.tshot { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; max-width: 300px; margin: 10px auto 0; }
+.tshot img { width: 100%; display: block; }
+.tbox { position: absolute; border: 2px solid #3b82f6; background: #3b82f61a; border-radius: 4px; padding: 0; min-width: 0; color: #fff; cursor: pointer; }
+.tbox.button { border-color: #f59e0b; background: #f59e0b1a; }
+.tbox span { position: absolute; left: -2px; top: -2px; font: 700 10px/1 system-ui, sans-serif; background: inherit; background-color: #111c; padding: 2px 3px; border-radius: 3px; }
+.tbox.guess { border-style: dashed; }
+.tbox.sel-input { border-color: #3b82f6; background: #3b82f677; border-width: 3px; }
+.tbox.sel-send { border-color: #22c55e; background: #22c55e77; border-width: 3px; }
+.linkbtn { background: none; border: 0; color: var(--accent, #6ea8ff); padding: 0; font: inherit; text-decoration: underline; cursor: pointer; }

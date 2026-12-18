@@ -1,0 +1,9 @@
+{
+  "name": "magi-relay",
+  "private": true,
+  "type": "module",
+  "description": "Only for the MAGI relay (Cloudflare Worker). The MAGI app itself needs no build or packages.",
+  "dependencies": {
+    "@cloudflare/puppeteer": "3.0.0"
+  }
+}
