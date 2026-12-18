@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.39';
+const APP_VERSION = '1.40';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -773,7 +773,7 @@ function moderatorMessages(rec, compact = false) {
   const devil = rec.devil && devilSeat ? `\n\nNote: ${devilSeat.label} was assigned to play devil's advocate in rebuttal rounds; weigh its arguments on merit, not as its sincere view.` : '';
   const sys = 'You are the neutral moderator of a debate between AI models from different companies. You did not take part. Summarize faithfully and fairly. You may judge which arguments were strongest, but do not invent arguments nobody made. Seats are anonymous (Seat A–D): refer to them by seat. Judge arguments on evidence and reasoning, not on how confident or long they are. ' + dateNote();
   const fc = rec.factcheck?.status === 'done' ? `\n\nLIVE WEB FACT-CHECK (done after the debate with live web search; trust it over unverified claims in the transcript, and if it corrected something that matters, say so in the Verdict):\n${rec.factcheck.text}` : '';
-  const code = rec.repoData ? `The debate was about the GitHub repository ${rec.repoData.repo}; the seats saw its code. What you need of it:\n\n${repoText(rec.repoData, compact ? 2500 : 8000)}\n---\n\n` : '';
+  const code = rec.repoData ? `The debate was about the GitHub repository ${rec.repoData.repo}; the seats saw its code. What you need of it:\n\n${briefingBlock(rec.repoData, compact)}${repoText(rec.repoData, compact ? 2500 : briefingBlock(rec.repoData) ? 4000 : 8000)}\n---\n\n` : '';
   const user = code + followCtx(rec) + `Question / scenario:\n"""\n${rec.question}\n"""\n\nFull debate transcript:\n\n${transcript(rec, Infinity, compact)}${roster}${sameCo}${self}${devil}${fc}\n\n` +
     'Write the final report in Markdown with exactly these sections. The first section is what most people will read, so it must stand on its own; the rest, under 450 words in total, explains how the panel got there:\n' +
     '## The answer\n(Plain everyday words, no jargon, no seat names, no talk about the debate. If the question asks for recommendations, steps, options or a ranking, give a numbered list, most important first, at most 7 items, each ONE short line: what to do, then a dash and why in a few words. Otherwise 1–3 short sentences. Leave out anything the fact-check proved wrong. If the panel could not see something it needed (e.g. a file), end with one line saying so.)\n' +
@@ -904,6 +904,7 @@ async function runDebate(rec) {
   wakeLock(true); render();
   try {
     const start = rec.feed.length + 1;
+    if (start === 1) await ensureBriefing(rec);
     for (let n = start; n <= rec.rounds; n++) {
       if (S.run.stopped) break;
       const active = rec.seats.filter(s => s.status === 'active');
@@ -1308,7 +1309,9 @@ function buildIntro(rec, compact, seat, role = 'write') {
   if (rec.repoData) {
     const small = ['groq', 'cerebras'].includes(seat?.provider), big = seat?.provider === 'google';
     const budget = compact ? 2500 : role === 'write' ? (small ? 12000 : big ? 60000 : 30000) : (small ? 5000 : big ? 30000 : 12000);
-    code = `THE CURRENT FILES in ${rec.repoData.repo} (branch ${rec.repoData.branch}). Change these files rather than starting over. Output every file you change complete (File: path, then the code block); files you don't change stay as they are.\n\n${repoText(rec.repoData, budget)}\n---\n\n`;
+    const brief = briefingBlock(rec.repoData, compact);
+    const room = Math.max(role === 'write' ? 4000 : 1500, budget - brief.length);
+    code = `THE CURRENT FILES in ${rec.repoData.repo} (branch ${rec.repoData.branch}). Change these files rather than starting over. Output every file you change complete (File: path, then the code block); files you don't change stay as they are. Only change files you can see in full below; for others, the briefing tells you what they do.\n\n${brief}${repoText(rec.repoData, room)}\n---\n\n`;
   }
   return code + ctx + `TASK:\n"""\n${rec.question}\n"""\n\n`;
 }
@@ -1395,6 +1398,7 @@ async function runBuild(rec) {
   rec.status = 'running'; wakeLock(true); render();
   try {
     const laps = Math.max(1, rec.rounds - 1);
+    if (!rec.feed.length) await ensureBriefing(rec);
     for (let lap = rec.feed.filter(r => r.kind === 'pass').length + 1; lap <= laps && !S.run.stopped; lap++) {
       const round = { n: lap, kind: 'pass', title: lap === 1 ? 'Draft and rewrites' : `Rewrite lap ${lap}`, turns: [] };
       rec.feed.push(round);
@@ -1617,6 +1621,7 @@ function buildHTML(rec) {
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Editor: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  h += briefingHTML(rec);
   const s = rec.summary, doc = finalDocOf(rec);
   const finished = s?.status === 'done' && rec.finalDoc;
   if (finished || (!running && doc)) {
@@ -3476,8 +3481,70 @@ function repoBudget(seat, n, compact) {
   const b = small || big;
   return n > 1 ? Math.min(b, 16000) : b; // later rounds carry the transcript too
 }
+// ---- code briefing: a big-limit model reads the whole repository once and briefs the small-limit ones
+const BRIEF_MAX = 9000; // characters
+const clip = (t, n) => (t.length > n ? t.slice(0, n) + '\n… (briefing shortened)' : t);
+function briefingMessages(rec, budget) {
+  const sys = 'You are a careful code reader preparing a briefing for other AI models that have small limits and cannot see the whole repository. Report facts only: what the code does and how, quoting it exactly. Do not recommend changes, do not judge quality, do not speculate; if you are unsure of something, say so. ' + dateNote();
+  const user = `${repoText(rec.repoData, budget)}\n---\n\nThe other models will be asked:\n"""\n${rec.question}\n"""\n\n` +
+    'Write the briefing in Markdown, at most 900 words plus the quotes, with exactly these sections:\n' +
+    '## What it is\n(2–3 sentences)\n' +
+    '## Files\n(one line per important file: path – what it does; group minor files together)\n' +
+    '## How it works\n(the main flow, step by step, naming the files and functions)\n' +
+    '## Key code\n(up to 8 short EXACT quotes, each at most 10 lines, each headed with its file path and function name. Pick the parts that matter most for the question above, such as how input and AI output are handled, security, storage, and whatever the question names.)\n' +
+    '## Facts that matter for the question\n(bullets of concrete, checkable facts with file and function, e.g. "All AI text goes through esc() before formatting (app.js, md)". Facts only, no advice.)\n' +
+    '## Not seen\n(files that were cut or not shown to you; "None" if you saw everything)';
+  return [{ role: 'system', content: sys }, { role: 'user', content: user }];
+}
+/** Before the first round: if some seats can't fit the code, the model with the biggest free limit writes a briefing. */
+async function ensureBriefing(rec) {
+  const rd = rec.repoData;
+  if (!rd || rd.briefing?.text || !S.run || S.run.stopped) return;
+  const full = repoText(rd, 1e9).length;
+  const seats = rec.seats.filter(x => x.status === 'active');
+  const smallest = Math.min(...seats.map(x => repoBudget(x, 1, false)));
+  if (full <= smallest) return; // everyone can already see all of it
+  const bad = new Set(rec.failedRefs || []);
+  const cands = availableModels().filter(m => !bad.has(ref(m)) && !UNFILTERED.test(m.id))
+    .map(m => ({ m, b: repoBudget(m, 1, false) }))
+    .filter(x => x.b > smallest)
+    .sort((a, b) => (b.b - a.b) || (b.m.score - a.m.score)).slice(0, 3);
+  for (const { m, b } of cands) {
+    if (!S.run || S.run.stopped) return;
+    rec.briefingRun = { modelName: m.name }; refresh(rec);
+    try {
+      const text = stripThink(await chat(m, briefingMessages(rec, b), () => {}, S.run.ctrl.signal, { temperature: 0.2 })).trim();
+      if (text.length < 200 || isRefusal(text)) throw new Error('too short');
+      rd.briefing = { text: clip(text, BRIEF_MAX), modelName: m.name, at: Date.now() };
+      if (S.repoPick && S.repoPick.repo === rd.repo && S.repoPick !== rd) S.repoPick.briefing = rd.briefing; // reuse for the next run on this repo
+      break;
+    } catch (e) {
+      if (!S.run || S.run.stopped) break;
+    }
+  }
+  rec.briefingRun = null;
+  if (!rd.briefing && cands.length) rec.notices.push("The code briefing couldn't be written, so each model sees only as much code as its free limit allows.");
+  refresh(rec); DB.put(rec).catch(() => {});
+}
+function briefingHTML(rec) {
+  if (rec.briefingRun) return `<div class="details-card"><span class="pulse"></span> 📋 ${esc(rec.briefingRun.modelName)} is reading all the code and writing a briefing for the other models…</div>`;
+  const b = rec.repoData?.briefing;
+  if (!b) return '';
+  return `<details class="details-card"><summary>📋 Code briefing by ${esc(b.modelName)}: what every model was told about the code</summary><div class="body">${md(b.text)}</div></details>`;
+}
+/** The briefing text as it goes into a prompt. */
+function briefingBlock(rd, compact) {
+  const b = rd?.briefing?.text;
+  if (!b) return '';
+  return `=== CODE BRIEFING (written by a model that read the WHOLE repository; factual. Trust its exact quotes; where you can also see the raw file below, the raw file wins) ===\n${compact ? clip(b, 4000) : b}\n=== END OF BRIEFING ===\n\n`;
+}
 function repoIntro(rec, seat, n, compact) {
   if (!rec.repoData) return '';
+  const brief = briefingBlock(rec.repoData, compact);
+  if (brief) {
+    const room = repoBudget(seat, n, compact) - brief.length;
+    return `THE CODE: this question is about the GitHub repository ${rec.repoData.repo}. First a briefing on the whole repository, then as many of its files as this model's free limit allows. Refer to files by path, quote the lines you mean, and suggest concrete changes; do not guess about code you cannot see.\n\n${brief}${room >= 1500 ? repoText(rec.repoData, room) : `Repository ${rec.repoData.repo}: ${rec.repoData.paths.length} files (no room for the raw files in this model's free limit; rely on the briefing).\n`}\n---\n\n`;
+  }
   return `THE CODE: this question is about the GitHub repository ${rec.repoData.repo}. Here is what this model's free limit allows you to see of it. Refer to files by path, quote the lines you mean, and suggest concrete changes; do not guess about files you cannot see.\n\n${repoText(rec.repoData, repoBudget(seat, n, compact))}\n---\n\n`;
 }
 function repoChipHTML() {
@@ -3738,6 +3805,7 @@ function debateHTML(rec) {
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  h += briefingHTML(rec);
   const crowd = crowding(rec);
   if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less, so treat this verdict with caution.</div>`;
   const kin = sameCompanyAsModerator(rec);
