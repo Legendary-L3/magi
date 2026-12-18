@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.42';
+const APP_VERSION = '1.43';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -60,7 +60,7 @@ const DEFAULTS = {
   relay: '', // your Cloudflare relay address, for GitHub Models
   ghToken: '', ghLogin: '', // token for Send to GitHub (separate from the Models one)
   autoReplace: false, devil: false, rounds: 3, length: 'normal',
-  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false,
+  seats: ['auto', 'auto', 'auto', 'auto'], moderator: 'auto', exportKeys: false, factCheck: false, diverse: true, compact: false, tailor: true,
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
 };
 // Used if GitHub's model list can't be loaded.
@@ -573,7 +573,45 @@ async function chat(target, messages, onDelta, runSignal, opts = {}) {
     throw e;
   }
 }
+// ---- prompt profiles: HOW a model is asked, never WHAT. Every model keeps all the instructions and material;
+// some get parts repeated or rearranged, and their maker's recommended settings.
+const PROFILES = [
+  { re: /deepseek-r1|r1-distill|deepseek-reasoner/i, temp: 0.6, noSystem: true }, // DeepSeek: no system prompt, temperature 0.6
+  { re: /qwen3|qwq/i, temp: 0.6 },                                                  // Qwen: 0.6 when thinking
+  { re: /gpt-oss/i, temp: 1.0 },                                                     // OpenAI's open models: 1.0
+];
+const profileOf = id => PROFILES.find(p => p.re.test(id)) || {};
+const isSmallModel = m => scoreOf(m.id) < 70 || /scout|\bmini\b|-mini|nano|tiny|small|(^|[^\d.])([1-9]|1[0-7])b\b/i.test(m.id);
+function tailorMessages(target, messages) {
+  if (S.settings.tailor === false) return messages;
+  const sys = messages.find(m => m.role === 'system');
+  let out = messages.map(m => ({ ...m }));
+  const lastUser = [...out].reverse().find(m => m.role === 'user');
+  // Long material (code, transcripts): repeat the instructions after it, where models follow them best.
+  if (sys && lastUser && typeof lastUser.content === 'string') {
+    const long = lastUser.content.length > (isSmallModel(target) ? 3000 : 12000);
+    if (long) lastUser.content += `\n\n---\nREMINDER of your instructions (the same as at the start, repeated because the material above is long):\n${sys.content}`;
+  }
+  // Models that work best without a system prompt get the same text at the top of the message instead.
+  if (sys && profileOf(target.id).noSystem) {
+    out = out.filter(m => m.role !== 'system');
+    const first = out.find(m => m.role === 'user');
+    if (first && typeof first.content === 'string') first.content = `INSTRUCTIONS:\n${sys.content}\n\n---\n\n${first.content}`;
+    else out.unshift({ role: 'user', content: sys.content });
+  }
+  return out;
+}
+/** Temperature: an explicit task setting wins; otherwise the maker's recommendation; otherwise 0.7. */
+const tempFor = (target, opts) => opts.temperature ?? (opts.search ? 0.2 : S.settings.tailor === false ? 0.7 : profileOf(target.id).temp ?? 0.7);
+/** Small models follow a layout better when they see one (layout only; the content is theirs). */
+function shapeHint(seat, n) {
+  if (S.settings.tailor === false || !isSmallModel(seat)) return '';
+  return n === 1
+    ? '\n\nLayout of your reply (your own content in place of the dots):\n**Position:** …\n**Reasons:**\n- …\n- …\n**Biggest uncertainty:** …\nKey premises:\n- …\n- …'
+    : '\n\nLayout of your reply (your own content in place of the dots):\n**Steelman:** … (Seat X)\n**Where I disagree:** …\n**Where I agree:** …\nPosition change: …\n**Position:** …\nKey premises:\n- …\n- …';
+}
 function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
+  messages = tailorMessages(target, messages);
   const P = prov(target.provider);
   const key = keyOf(target.provider);
   const ctrl = new AbortController();
@@ -598,7 +636,7 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
     if (target.provider === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'MAGI'; }
     const res = await fetch(P.base + '/chat/completions', {
       method: 'POST', headers, signal: ctrl.signal,
-      body: JSON.stringify(thinkParams(target, opts, { model: target.id, messages, stream: true, temperature: opts.temperature ?? (opts.search ? 0.2 : 0.7) })),
+      body: JSON.stringify(thinkParams(target, opts, { model: target.id, messages, stream: true, temperature: tempFor(target, opts) })),
     });
     if (!res.ok) {
       let j = null; try { j = await res.json(); } catch {}
@@ -726,7 +764,7 @@ function seatMessages(rec, seat, n, prior, compact = false) {
   let user;
   const ctx = repoIntro(rec, seat, n, compact) + followCtx(rec);
   if (n === 1) {
-    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk. Finish with "Key premises:".`;
+    user = ctx + `Question / scenario:\n"""\n${rec.question}\n"""\n\nThis is the opening round. You cannot see the other participants' answers yet. Give your independent position: your answer, your key reasons, and the biggest uncertainty or risk. Finish with "Key premises:".` + shapeHint(seat, 1);
   } else {
     const last = n === rec.rounds;
     const mine = prior.split(`**${seat.label}:**`).join(`**${seat.label} (you):**`);
@@ -736,7 +774,7 @@ function seatMessages(rec, seat, n, prior, compact = false) {
       '2. Where you disagree: challenge the weakest arguments directly, with reasons.\n' +
       '3. Where you agree, briefly.\n' +
       '4. Start a line with "Position change:" and say whether your position changed and what changed it (or "none").\n' +
-      `5. Your ${last ? 'final' : 'current'} position in one or two sentences, then "Key premises:".`;
+      `5. Your ${last ? 'final' : 'current'} position in one or two sentences, then "Key premises:".` + shapeHint(seat, n);
     if (seat.joinedRound === n && seat.replacing) {
       user += `\n\nNote: you are joining the debate now, replacing ${seat.replacing}, who had to leave. Their earlier arguments appear under ${seat.label} in the transcript. You are not bound by them: speak for yourself.`;
     }
@@ -3793,6 +3831,7 @@ function setupHTML() {
       <div class="seg" style="margin-bottom:6px">${Object.keys(LENGTHS).map(l => `<button data-length="${l}" class="${st.length === l ? 'on' : ''}">${l[0].toUpperCase() + l.slice(1)}</button>`).join('')}</div>
       ${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
+      ${toggleHTML('tailor', 'Tailor prompts to each model', "Changes only how each model is asked, never what: instructions are repeated after long code, small models get a layout to follow, and each model gets its maker's recommended settings. Every model still gets the same question, code and debate.")}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${val || cre ? '' : toggleHTML('devil', "Devil's advocate", 'The last seat argues against whatever the others agree on (from round 2).')}
       ${val || cre ? '' : toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}
@@ -3975,6 +4014,7 @@ function settingsHTML() {
       <div class="row" style="margin-top:8px"><a class="btn sm" href="${RELAY_GUIDE}" target="_blank" rel="noopener">Relay setup guide ↗</a>${st.relay ? '<button class="btn sm" data-act="relayCheck">Check relay</button>' : ''}</div></div>
     <h2>Debate behaviour</h2><div class="card">${autoReplaceHTML()}
       ${toggleHTML('compact', 'Compact mode', 'Shorter, bullet-point arguments, and reasoning models think less. Uses roughly half the tokens and runs faster; the verdict stays in normal English.')}
+      ${toggleHTML('tailor', 'Tailor prompts to each model', "Changes only how each model is asked, never what: instructions are repeated after long code, small models get a layout to follow, and each model gets its maker's recommended settings. Every model still gets the same question, code and debate.")}
       ${toggleHTML('diverse', 'One seat per company', "Never fill a seat (at the start or as a replacement) with a model from a company already at the table. If none is available, the debate continues with fewer seats. Recommended.")}
       ${toggleHTML('devil', "Devil's advocate by default", 'The last seat argues against the emerging consensus.')}
       ${toggleHTML('factCheck', 'Live fact-check', 'After the debate, a model with live web search checks the key facts and shows sources. The verdict then uses the results. Needs a Google or Groq key; uses 1 extra request.')}</div>
