@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.34';
+const APP_VERSION = '1.35';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -606,7 +606,7 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
     }
     reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', full = '';
+    let buf = '', full = '', finish = '', thought = false;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -620,16 +620,22 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
         let j; try { j = JSON.parse(data); } catch { continue; }
         if (Array.isArray(j)) j = j[0];
         if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
-        const delta = j.choices?.[0]?.delta || {};
+        const ch = j.choices?.[0] || {};
+        if (ch.finish_reason) finish = ch.finish_reason;
+        const cf = ch.content_filter_results || j.prompt_filter_results?.[0]?.content_filter_results;
+        if (cf && Object.values(cf).some(v => v?.filtered)) finish = 'content_filter';
+        const delta = ch.delta || {};
         const d = delta.content;
         if (d) { full += d; onDelta(d); bump(); }
         else if (delta.reasoning || delta.reasoning_content) {
-          opts.onThinking?.();
+          thought = true; opts.onThinking?.();
           if (!full && Date.now() - startedAt < 150000) bump(); // thinking counts as progress, but not forever
         }
       }
     }
     if (timedOut) throw new Error(timedOut);
+    if (!full.trim() && finish === 'content_filter') { const e = new Error(`${P.short}'s content filter blocked this answer`); e.kind = 'filtered'; throw e; }
+    if (!full.trim() && finish === 'length') { const e = new Error(thought ? 'Ran out of room while thinking, before writing an answer' : 'Stopped at its length limit before writing an answer'); e.kind = 'empty'; throw e; }
     return full;
   })().catch(e => {
     if (timedOut) { const t = new Error(timedOut); t.kind = 'timeout'; throw t; }
@@ -642,6 +648,7 @@ function classify(e) {
   let type = 'error';
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
+  else if (e.kind === 'filtered' || /content.?filter|content management policy|responsible ai|filtered due to/i.test(msg)) type = 'filtered';
   else if (st === 413 || /request too large|tokens per minute|\bTPM\b|context.?length|maximum context|too many tokens|reduce the length/i.test(msg)) type = 'toolarge';
   else if (st !== 429 && (/subscription|not activated|no active plan/i.test(msg) || ([401, 402, 403].includes(st) && /activate|payment required/i.test(msg)))) type = 'noplan';
   else if (st === 503 || st === 529 || /high demand|overloaded|try again later|temporarily unavailable|capacity/i.test(msg)) type = 'busy';
@@ -654,7 +661,7 @@ function classify(e) {
   const labels = {
     limit: 'hit its usage limit', toolarge: 'got a request too big for its free limit', busy: 'is overloaded right now (busy servers)',
     noplan: "was refused: this account isn't activated for API use yet", notfree: "isn't available on your free plan", unavailable: 'is no longer available', auth: 'was refused (API key problem)',
-    network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', error: 'ran into an error',
+    network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', filtered: "was blocked by its provider's content filter", error: 'ran into an error',
   };
   // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
   const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0|86400/i.test(msg));
@@ -1031,7 +1038,7 @@ function confidenceWarning(rec) {
 
 /** Runs one model's turn. On failure: ask the user (or auto-replace if the toggle is on). */
 async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
-  let autoTries = 0, quietRetries = 0, rateRetries = 0;
+  let autoTries = 0, quietRetries = 0, rateRetries = 0, emptyRetries = 0;
   const where = n ? `Round ${n}` : 'the summary';
   for (;;) {
     if (!S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
@@ -1093,12 +1100,16 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         await new Promise(r => setTimeout(r, 4000 * rateRetries));
         continue;
       }
+      // An empty answer is often a one-off: ask the same model once more before giving up on it.
+      if (f.type === 'empty' && emptyRetries++ < 1) { turn.text = ''; continue; }
       turn.status = 'waiting'; refresh(rec);
       let d;
       if (opts.noReplace) d = { action: 'drop', auto: true }; // a seat chosen on purpose (e.g. Unfiltered) is never swapped for another model
       else if (rec.autoReplace) {
         // Only well-known models are brought in automatically; obscure ones tend to hang or fail.
-        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target))).filter(m => m.score >= 60)[0] : null;
+        // A provider's content filter (or empty answers from GitHub's) applies to all its models, so look elsewhere.
+        const sameFilter = f.type === 'filtered' || (f.type === 'empty' && target.provider === 'github');
+        const cand = autoTries++ < 4 ? (target.idx === 'M' ? candidatesFor(rec, target) : diverseOnly(rec, candidatesFor(rec, target))).filter(m => m.score >= 60 && !(sameFilter && m.provider === target.provider))[0] : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
       } else {
         d = await askUser(rec, target, where, f);
@@ -1622,7 +1633,7 @@ function buildHTML(rec) {
   if (!running) {
     if (!finished && currentDoc(rec)) actions.push(`<button class="btn" data-act="finishBuild">Write final version now</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push(`<button class="btn" data-act="reask">Build again</button>`);
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the team got there</div>`;
@@ -1630,7 +1641,7 @@ function buildHTML(rec) {
     h += `<div class="round-h">${r.kind === 'review' ? 'Review' : 'Lap ' + r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(t => turnHTML(t.version ? { ...t, label: `${t.label} · v${t.version}` } : t)).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop build</button></div>`;
+  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop build</button></div>`;
   return h;
 }
 /** After each render: copy buttons on code blocks, tick boxes in checklist mode. */
@@ -2417,7 +2428,7 @@ function validateHTML(rec) {
     else if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write report now</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push(`<button class="btn" data-act="reask">Check again</button>`);
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
@@ -2429,7 +2440,7 @@ function validateHTML(rec) {
     h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop</button></div>`;
   return h;
 }
 function validateSetupHTML() {
@@ -2825,7 +2836,7 @@ function createHTML(rec) {
     if (pick) actions.push('<button class="btn primary" data-act="imgAgain">🔁 Another version</button>', '<button class="btn" data-act="captions">✍️ Captions</button>');
     actions.push('<button class="btn" data-act="share">Share notes</button>');
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push('<button class="btn" data-act="reask">Create again</button>');
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the panel got there</div>`;
@@ -2833,7 +2844,7 @@ function createHTML(rec) {
     h += `<div class="round-h">Step ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop</button></div>`;
   return h;
 }
 function createSetupHTML() {
@@ -3720,7 +3731,7 @@ function debateHTML(rec) {
     }
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push(`<button class="btn" data-act="reask">Ask again</button>`);
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
@@ -3739,7 +3750,7 @@ function debateHTML(rec) {
     h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn danger" data-act="stop">■ Stop debate</button></div>`;
+  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop debate</button></div>`;
   return h;
 }
 
@@ -4164,11 +4175,17 @@ document.addEventListener('click', async e => {
   if (act === 'followStart') return startFollowUp(S.current);
   if (act === 'reask') {
     const c = S.current;
+    if (S.run && S.run.rec === c) {
+      if (!confirm('Stop this run and go back to edit the prompt?')) return;
+      stopDebate();
+    }
     S.mode = c.kind || 'debate';
     if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
     else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
     else S.draft = c.question;
-    S.current = null; render(); return window.scrollTo(0, 0);
+    S.current = null; render(); window.scrollTo(0, 0);
+    const q = $('#question'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+    return;
   }
   if (act === 'summarize') return summarizeNow(S.current);
   if (act === 'share') return S.current.kind === 'build' ? buildShare(S.current) : shareDebate(S.current);
