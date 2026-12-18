@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.45';
+const APP_VERSION = '1.46';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -64,6 +64,7 @@ const DEFAULTS = {
   custom: [], // your own AIs: [{ id, name, base, key, models: [modelId…] }]
   webSites: [], // ⚖️ chat websites MAGI was taught: [{ id, url, name, recipe: { pre, input, send, enter }, verified }]
   aCustom: '', // ⚖️ your own test prompts
+  aPicPrompts: '', // ⚖️ your own picture prompts
 };
 // Used if GitHub's model list can't be loaded.
 const GITHUB_FALLBACK = [
@@ -4422,7 +4423,8 @@ document.addEventListener('click', async e => {
     if (c.kind === 'create') { S.draft = c.question; S.cPurpose = c.purpose; S.cAspect = c.aspect; S.cQuality = c.quality; S.cPersona = c.persona && personaById(c.persona.id) ? c.persona.id : null; S.cRefs = c.persona ? [] : [...(c.refs || [])]; }
     else if (c.kind === 'assess') {
       S.aPick = new Set(c.contestants.filter(x => x.type === 'text' && !x.web).map(x => x.ref)); S.aWeb = new Set(c.contestants.filter(x => x.web && webSites().some(w => w.id === x.id)).map(x => x.id));
-      if (c.customText) S.settings.aCustom = c.customText; S.aImg = new Set(c.contestants.filter(x => x.type === 'image').map(x => x.ref));
+      if (c.customText) S.settings.aCustom = c.customText;
+      if (c.picText) S.settings.aPicPrompts = c.picText; S.aImg = new Set(c.contestants.filter(x => x.type === 'image').map(x => x.ref));
       S.aAreas = new Set(c.areas); S.aDepth = c.depth; S.aSites = c.sites.map(x => x.url).join('\n');
     }
     else if (c.kind === 'validate') { S.vUrl = c.url; S.draft = c.purpose || ''; S.vOwner = !!c.owner; S.vPick = c.repo ? { url: c.url, repo: c.repo, buildId: c.parentId, buildQ: c.parentQuestion } : null; }
@@ -4464,6 +4466,7 @@ document.addEventListener('input', e => {
   if (e.target.id === 'vUrl') S.vUrl = e.target.value;
   if (e.target.id === 'aSites') S.aSites = e.target.value;
   if (e.target.id === 'aCustom') { S.settings.aCustom = e.target.value; saveSettings(); }
+  if (e.target.id === 'aPicPrompts') { S.settings.aPicPrompts = e.target.value; saveSettings(); }
 });
 document.addEventListener('change', async e => {
   const t = e.target;

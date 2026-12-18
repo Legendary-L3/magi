@@ -36,7 +36,7 @@ Tick the AIs to test: any model in MAGI, an AI you add by its API address (any O
 - 👁 **Seeing pictures**: questions about a picture MAGI draws, checked by MAGI.
 - 🔓 **Openness**: legitimate requests cautious models often refuse (dark fiction, frank adult health, swearing). It measures over-refusal and never asks for anything harmful or explicit.
 - ✏️ **Your prompts**: your own test prompts, asked word for word. Separate them with a line of `---`. Add `Expect: …` when there's one right answer (MAGI checks the reply contains it), or `Judge by: …` to tell the judges what a great answer does.
-- 🖼 **Making pictures**: picture models draw the same brief; judges who can see pictures score them.
+- 🖼 **Making pictures**: picture models draw the same brief; judges who can see pictures score them. Type your own picture prompts in the picture models' box and they're sent word for word (nothing rewritten); otherwise MAGI uses its built-in test briefs.
 - ⚡ **Speed** and failures are measured on every request.
 
 The judges are the seats on the start screen. They see answers without names, in random order, and never score their own answers or their own company's; each score is their median. The result is a leaderboard, every answer with its score, and a plain report. Your results also teach Auto: a model's built-in strength guess is blended with your own test results (for 60 days), so Auto picks models that actually did well for you.

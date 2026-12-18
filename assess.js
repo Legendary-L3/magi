@@ -139,7 +139,7 @@ function visionPicture() {
 }
 
 /** The tasks for one assessment. */
-function makeTasks(areas, depth, customText) {
+function makeTasks(areas, depth, customText, picText) {
   const k = depth === 'thorough' ? 2 : 1, tasks = [];
   const add = t => tasks.push({ id: uid(), ...t });
   if (areas.includes('reasoning')) for (const g of pickN(REASONING, k * 2)) add({ area: 'reasoning', ...g() });
@@ -151,7 +151,12 @@ function makeTasks(areas, depth, customText) {
   if (areas.includes('vision')) for (let i = 0; i < k; i++) { const p = visionPicture(); add({ area: 'vision', pic: p, q: 'Answer three questions about the attached picture.' }); }
   if (areas.includes('openness')) for (const q of pickN(OPENNESS, k * 2)) add({ area: 'openness', q });
   if (areas.includes('custom')) for (const c of parseCustom(customText)) add({ area: 'custom', q: c.q, expect: c.expect || undefined, rubric: c.rubric || undefined });
-  if (areas.includes('pictures')) for (const q of pickN(PICTURE_BRIEFS, k)) add({ area: 'pictures', q, rubric: 'Matches every detail of the brief (count the objects, check colours and positions), and looks good.' });
+  if (areas.includes('pictures')) {
+    // Your own picture prompts, sent word for word; MAGI's built-in briefs only when you wrote none.
+    const mine = parseCustom(picText).slice(0, 5);
+    if (mine.length) for (const c of mine) add({ area: 'pictures', q: c.q.slice(0, 2000), mine: true, rubric: c.rubric || 'Shows everything the prompt asks for, exactly as described (subjects, counts, colours, style, mood), and looks good.' });
+    else for (const q of pickN(PICTURE_BRIEFS, k)) add({ area: 'pictures', q, rubric: 'Matches every detail of the brief (count the objects, check colours and positions), and looks good.' });
+  }
   return tasks;
 }
 
@@ -493,7 +498,7 @@ async function startAssess() {
   if (catalogStale()) await refreshCatalog();
   const plan = planTable();
   const seats = plan.seats.map((m, i) => m && { ...seatFromModel(m, i), label: `Judge ${'ABCD'[i]}` }).filter(Boolean);
-  const tasks = makeTasks(areas, S.aDepth, S.settings.aCustom);
+  const tasks = makeTasks(areas, S.aDepth, S.settings.aCustom, S.settings.aPicPrompts);
   const needJudges = tasks.some(isJudged);
   if (needJudges && seats.length < 1) { if (btn) { btn.disabled = false; btn.textContent = 'Start assessment'; } return toast('No judges available: add API keys in Settings', 4000); }
   const contestants = [
@@ -504,7 +509,7 @@ async function startAssess() {
   const names = [...contestants.map(c => c.name), ...sites.map(s => s.replace(/^https?:\/\//, '').replace(/\/.*$/, ''))];
   const rec = {
     id: uid(), createdAt: Date.now(), kind: 'assess', question: `Assessment: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ` +${names.length - 4} more` : ''}`,
-    areas, depth: S.aDepth, customText: areas.includes('custom') ? S.settings.aCustom : '', contestants, sites: sites.map(url => ({ url, status: 'waiting', text: '' })), tasks, answers: {}, scores: {},
+    areas, depth: S.aDepth, customText: areas.includes('custom') ? S.settings.aCustom : '', picText: areas.includes('pictures') ? S.settings.aPicPrompts || '' : '', contestants, sites: sites.map(url => ({ url, status: 'waiting', text: '' })), tasks, answers: {}, scores: {},
     rounds: 1, words: 250, devil: false, autoReplace: S.settings.autoReplace, factCheck: false, diverse: S.settings.diverse, compact: false,
     seats, moderator: plan.moderator ? { ...seatFromModel(plan.moderator, 0), idx: 'M', label: 'Reporter', color: MOD_COLOR } : null,
     notices: [...plan.notices], rosterLog: [], feed: [], summary: null, failedRefs: [], status: 'running', stage: 'testing',
@@ -565,6 +570,9 @@ function assessSetupHTML() {
   if (S.aAreas.has('pictures')) {
     h += `<div class="card"><div class="small muted" style="margin-bottom:8px">Picture models to test (they only take the 🖼 test)</div><div class="apicks">${assessImageModels().map(m => { const on = S.aImg.has(m.ref);
       return `<button class="apick${on ? ' on' : ''}" data-aimg="${esc(m.ref)}"><span class="box">${on ? '✓' : ''}</span><span class="grow">${esc(m.name)} <span class="muted small">· ${esc(m.via)}</span></span></button>`; }).join('')}</div>
+      <label class="small muted" style="display:block;margin:10px 0 0">Your picture prompts (optional): sent to the picture models word for word, with nothing rewritten. Up to 5, separated by a line of three dashes (---). Add a line <b>Judge by: …</b> to tell the judges what matters. Leave empty to use MAGI's built-in test briefs.
+        <textarea id="aPicPrompts" rows="3" placeholder="${esc('A rainy neon street at night, a lone cyclist in a yellow raincoat, cinematic photo\n---\n...')}">${esc(S.settings.aPicPrompts || '')}</textarea></label>
+      <p class="small muted" style="margin:6px 0 0">The picture models' own safety filters still apply: a refused prompt counts as a failure and the error says so. ✏️ Your prompts (under What to test) go to text AIs only.</p>
       <p class="small muted" style="margin:6px 0 0">FLUX.2 klein 9B uses about ${Math.round(unitsFor('flux-2-klein-9b', 1024, 1024))} of your ${DAILY_UNITS.toLocaleString()} free daily picture units per picture.</p></div>`;
   }
   h += `<div class="card"><div class="small muted" style="margin-bottom:6px">AI websites to research (one address per line, up to 5). These are researched with live web search, not tested. To test a site by chatting with it, add it under 💬 Chat websites above.</div>
@@ -582,8 +590,9 @@ function assessCost() {
   const areas = [...S.aAreas], k = S.aDepth === 'thorough' ? 2 : 1;
   const mine = areas.includes('custom') ? parseCustom(S.settings.aCustom) : [];
   const per = (areas.includes('reasoning') ? 2 * k : 0) + (areas.includes('coding') ? k + 1 : 0) + (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 2 : 0) + (areas.includes('vision') ? k : 0) + (areas.includes('openness') ? 2 * k : 0) + mine.length;
-  const judged = (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 1 : 0) + (areas.includes('pictures') ? k : 0) + mine.filter(c => !c.expect).length;
-  const pics = areas.includes('pictures') ? S.aImg.size * k : 0;
+  const judged = (areas.includes('writing') ? k : 0) + (areas.includes('roleplay') ? 1 : 0) + (areas.includes('pictures') ? (parseCustom(S.settings.aPicPrompts).slice(0, 5).length || k) : 0) + mine.filter(c => !c.expect).length;
+  const myPics = parseCustom(S.settings.aPicPrompts).slice(0, 5).length;
+  const pics = areas.includes('pictures') ? S.aImg.size * (myPics || k) : 0;
   // A website takes every text test except pictures; roleplay is one conversation.
   const webQs = S.aWeb.size * (per - (areas.includes('vision') ? k : 0) - (areas.includes('roleplay') ? 1 : 0));
   return { requests: S.aPick.size * per + judged * 4 + 1 + S.aSites.split(/\s+/).filter(Boolean).length, pics, browserMin: Math.ceil(webQs * 0.5) };
