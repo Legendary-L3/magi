@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.37';
+const APP_VERSION = '1.38';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -1090,7 +1090,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       rec.providerFails = rec.providerFails || {};
       // Usage limits at OpenRouter and Mistral apply to the whole account, so one limit rules out the provider.
       const accountWide = f.type === 'limit' && f.daily && (target.provider === 'openrouter' || target.provider === 'mistral');
-      rec.providerFails[target.provider] = (rec.providerFails[target.provider] || 0) + (accountWide || ['auth', 'noplan', 'network'].includes(f.type) ? 2 : 1);
+      // A refusal, filter block or empty answer is about one model and this topic, not the provider being down.
+      if (!['refused', 'filtered', 'empty'].includes(f.type)) rec.providerFails[target.provider] = (rec.providerFails[target.provider] || 0) + (accountWide || ['auth', 'noplan', 'network'].includes(f.type) ? 2 : 1);
       // iPhone pauses web apps in the background, which kills open requests. Quietly retry those.
       if ((f.type === 'network' || f.type === 'timeout') && S.lastHidden >= started && quietRetries < 2) {
         quietRetries++; await waitVisible(); continue;
@@ -1149,17 +1150,16 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
   }
 }
 
-/** The replacement brought in automatically. Order: a well-known model from a company not at the table;
- *  after a refusal or filter block, an uncensored model if you have one; then a well-known model even from a
- *  company already seated; then any other model. Only when nothing at all is left does the seat stay empty. */
+/** The replacement brought in automatically, never from a company already at the table (unless you turned
+ *  that rule off). Order: after a refusal or filter block, an uncensored model if you have one; a well-known
+ *  model; then any other model. Only when none is left does the seat stay empty. */
 function autoPick(rec, target, f, sameFilter) {
   const base = candidatesFor(rec, target).filter(m => !(sameFilter && m.provider === target.provider));
   if (!base.length) return null;
   if (target.idx === 'M') return base[0];
   const div = diverseOnly(rec, base);
   const blocked = sameFilter || f.type === 'refused' || f.type === 'filtered';
-  return (blocked && div.find(m => UNFILTERED.test(m.id))) || div.find(m => m.score >= 60)
-    || (blocked && base.find(m => UNFILTERED.test(m.id))) || base.find(m => m.score >= 60) || div[0] || base[0];
+  return (blocked && div.find(m => UNFILTERED.test(m.id))) || div.find(m => m.score >= 60) || div[0] || null;
 }
 function autoDropReason(rec, target) {
   const all = candidatesFor(rec, target);
