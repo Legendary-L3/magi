@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.41';
+const APP_VERSION = '1.42';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -3702,6 +3702,55 @@ const toggleHTML = (key, title, desc) => `
 const autoReplaceHTML = () => toggleHTML('autoReplace', 'Auto-replace models',
   'If a model hits its limit mid-debate, swap in another free model without asking. Off = MAGI pauses and asks you.');
 
+// ---- 🩺 test the chosen models before a run: a tiny request each (with the repo's code if one is picked)
+async function testModels() {
+  if (S.mtest?.running || S.run) return;
+  S.mtest = { running: true, res: {}, log: [] }; render();
+  const rd = S.mode === 'debate' || S.mode === 'build' ? S.repoPick : null;
+  const one = async m => {
+    const r = ref(m); S.mtest.res[r] = { state: 'testing' }; render();
+    const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 60000), t0 = Date.now();
+    try {
+      const code = rd ? `${repoText(rd, repoBudget(m, 1, false))}\n---\n\n` : '';
+      const out = stripThink(await chat(m, [{ role: 'user', content: code + 'This is a connection test. Reply with exactly the word OK and nothing else.' }], () => {}, ctrl.signal, { lowThinking: true, temperature: 0 })).trim();
+      if (!out) { const e = new Error('The model returned an empty answer'); e.kind = 'empty'; throw e; }
+      S.mtest.res[r] = { state: 'ok', ms: Date.now() - t0, code: code.length };
+      return true;
+    } catch (e) {
+      const f = ctrl.signal.aborted && !e.status ? { label: "didn't answer within 60 seconds", detail: '' } : classify(e);
+      S.mtest.res[r] = { state: 'fail', label: f.label, detail: f.detail };
+      return false;
+    } finally { clearTimeout(timer); render(); }
+  };
+  for (let pass = 0; pass < 3; pass++) {
+    const plan = planTable();
+    const list = [...plan.seats.map((m, i) => ({ m, auto: S.settings.seats[i] === 'auto', who: `Seat ${'ABCD'[i]}` })),
+      { m: plan.moderator, auto: !S.settings.moderator || S.settings.moderator === 'auto', who: S.mode === 'create' ? 'Art director' : 'Moderator' }]
+      .filter(x => x.m && !S.mtest.res[ref(x.m)]);
+    if (!list.length) break;
+    const results = await Promise.all(list.map(x => one(x.m).then(ok => ({ ...x, ok }))));
+    const failedAuto = results.filter(x => !x.ok && x.auto);
+    if (!failedAuto.length) break;
+    S.catalog.bad = S.catalog.bad || {};
+    for (const x of failedAuto) {
+      const res = S.mtest.res[ref(x.m)];
+      S.catalog.bad[ref(x.m)] = { until: Date.now() + 36e5, why: 'failed the test before a run: ' + res.label, detail: res.detail };
+      S.mtest.log.push(`${x.who}: ${x.m.name} ${res.label}, so Auto picked another model (set aside for an hour).`);
+    }
+    saveCatalog();
+  }
+  S.mtest.running = false;
+  const bad = Object.values(S.mtest.res).filter(x => x.state === 'fail').length;
+  toast(bad ? 'Test done: see the ✗ marks' : 'All models answered ✓');
+  render();
+}
+function seatCheckHTML(m) {
+  const r = m && S.mtest?.res[ref(m)];
+  if (!r) return '';
+  if (r.state === 'testing') return '<div class="seatchk"><span class="pulse"></span> testing…</div>';
+  if (r.state === 'ok') return `<div class="seatchk ok">✓ answered in ${(r.ms / 1000).toFixed(1)}s${r.code ? ` with ${Math.round(r.code / 1000)}k characters of code` : ''}</div>`;
+  return `<div class="seatchk err">✗ ${esc(r.label)}${r.detail ? `<span class="muted"> · ${esc(r.detail.slice(0, 140))}</span>` : ''}</div>`;
+}
 function setupHTML() {
   const st = S.settings;
   const keyCount = Object.values(st.keys).filter(Boolean).length + st.custom.length;
@@ -3728,10 +3777,12 @@ function setupHTML() {
   for (let i = 0; i < 4; i++) {
     const m = plan.seats[i];
     h += `<div class="seat" style="--c:${SEAT_COLORS[i]}"><span class="dot"></span><span class="lbl">Seat ${'ABCD'[i]}</span>
-      <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${prov(m.provider).short})` : 'Auto: (empty seat)')}</select></div>`;
+      <select data-seat="${i}">${modelOptions(st.seats[i], m ? `Auto: ${m.name} (${prov(m.provider).short})` : 'Auto: (empty seat)')}</select>${seatCheckHTML(m)}</div>`;
   }
   h += `<div class="seat" style="--c:${MOD_COLOR}"><span class="dot"></span><span class="lbl">Moderator</span>
-      <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${prov(plan.moderator.provider).short})` : 'Auto')}</select></div>`;
+      <select data-seat="M">${modelOptions(st.moderator, plan.moderator ? `Auto: ${plan.moderator.name} (${prov(plan.moderator.provider).short})` : 'Auto')}</select>${seatCheckHTML(plan.moderator)}</div>`;
+  if (nModels) h += `<div class="row" style="margin:4px 0 8px"><button class="btn sm" data-act="testModels"${S.mtest?.running || S.run ? ' disabled' : ''}>${S.mtest?.running ? '<span class="pulse"></span> Testing…' : '🩺 Test these models'}</button><span class="small muted" style="align-self:center">${S.repoPick && (S.mode === 'debate' || S.mode === 'build') ? 'one small request each, with the repo code' : 'one tiny request each'}</span></div>`;
+  for (const l of S.mtest?.log || []) h += `<div class="notice">↺ ${esc(l)}</div>`;
   if (cre) h += `<p class="small muted" style="margin:6px 0 0">The moderator is the art director. 👁 = can look at pictures: these models judge the drafts. ${[...plan.seats, plan.moderator].filter(m => m && canSee(m)).length ? '' : '<b>None of these can see pictures right now</b>, so drafts are judged from their prompts only.'}</p>`;
   for (const n of plan.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   h += `<p class="small muted" style="margin:6px 0 0">Auto picks models from different companies and spreads them across your providers so no single free limit runs out first.</p></div>
@@ -4309,6 +4360,7 @@ document.addEventListener('click', async e => {
     const q = $('#question'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
     return;
   }
+  if (act === 'testModels') return testModels();
   if (act === 'summarize') return summarizeNow(S.current);
   if (act === 'share') return S.current.kind === 'build' ? buildShare(S.current) : shareDebate(S.current);
   if (act === 'refreshModels') {
