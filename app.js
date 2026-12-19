@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.48';
+const APP_VERSION = '1.49';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -4209,6 +4209,7 @@ function debateMarkdown(rec) {
     for (const t of r.turns) {
       out += `### ${t.label}: ${t.modelName}\n\n`;
       for (const n of t.notes) out += `> ${n}\n\n`;
+      if (t.errors?.length) out += `> Error details:\n${t.errors.map(e => `> - ${e.replace(/\s+/g, ' ')}`).join('\n')}\n\n`;
       if (t.text) out += stripThink(t.text) + '\n\n';
     }
   }
