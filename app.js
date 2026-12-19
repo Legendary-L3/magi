@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.47';
+const APP_VERSION = '1.48';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -649,17 +649,20 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
     }
     reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = '', full = '', finish = '', thought = false;
+    const ctype = res.headers.get('content-type') || '?';
+    let buf = '', full = '', finish = '', thought = false, raw = '', dataLines = 0, lastData = '';
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      buf += dec.decode(value, { stream: true });
+      const chunk = dec.decode(value, { stream: true });
+      buf += chunk; if (raw.length < 4000) raw += chunk;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
         if (!data || data === '[DONE]') continue;
+        dataLines++; lastData = data;
         let j; try { j = JSON.parse(data); } catch { continue; }
         if (Array.isArray(j)) j = j[0];
         if (j.error) throw apiError(Number(j.error.code) || 500, j, 'Stream error');
@@ -677,8 +680,22 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
       }
     }
     if (timedOut) throw new Error(timedOut);
+    // Some services ignore "stream" and send one plain JSON answer instead.
+    if (!dataLines && raw.trim().startsWith('{')) {
+      let j = null; try { j = JSON.parse(raw); } catch {}
+      if (j?.error) throw apiError(Number(j.error.code) || res.status, j, 'Error');
+      const c = j?.choices?.[0];
+      if (c?.message?.content) { full = String(c.message.content); onDelta(full); }
+      if (c?.finish_reason) finish = c.finish_reason;
+    }
     if (!full.trim() && finish === 'content_filter') { const e = new Error(`${P.short}'s content filter blocked this answer`); e.kind = 'filtered'; throw e; }
     if (!full.trim() && finish === 'length') { const e = new Error(thought ? 'Ran out of room while thinking, before writing an answer' : 'Stopped at its length limit before writing an answer'); e.kind = 'empty'; throw e; }
+    if (!full.trim()) {
+      // Say exactly what came back, so an empty answer can be traced (shown under Error details).
+      const what = dataLines ? `${dataLines} stream message${dataLines > 1 ? 's' : ''}, the last: ${lastData.slice(0, 220)}` : `no stream messages; it sent: ${raw.trim().slice(0, 220) || 'nothing at all'}`;
+      const e = new Error(`The model returned an empty answer (status ${res.status}, ${ctype.split(';')[0]}, finish: ${finish || 'none'}${thought ? ', it only thought' : ''}; ${what})`);
+      e.kind = 'empty'; throw e;
+    }
     return full;
   })().catch(e => {
     if (timedOut) { const t = new Error(timedOut); t.kind = 'timeout'; throw t; }
@@ -694,11 +711,13 @@ function isRefusal(t) {
 function classify(e) {
   const st = e.status || 0, msg = String(e.message || e);
   let type = 'error';
+  // "Limit 1000, Used 424, Requested 771": the request fits the per-minute limit, it just has to wait. Too big only when Requested > Limit.
+  const tpm = msg.match(/Limit:?\s*(\d+),\s*Used:?\s*(\d+),\s*Requested:?\s*(\d+)/i);
   if (e.kind === 'timeout') type = 'timeout';
   else if (e.kind === 'empty') type = 'empty';
   else if (e.kind === 'refused') type = 'refused';
   else if (e.kind === 'filtered' || /content.?filter|content management policy|responsible ai|filtered due to/i.test(msg)) type = 'filtered';
-  else if (st === 413 || /request too large|tokens per minute|\bTPM\b|context.?length|maximum context|too many tokens|reduce the length/i.test(msg)) type = 'toolarge';
+  else if (st === 413 || /request too large|context.?length|maximum context|too many tokens|reduce the length/i.test(msg) || (/tokens per minute|\bO?TPM\b/i.test(msg) && (!tpm || +tpm[3] > +tpm[1]))) type = 'toolarge';
   else if (st !== 429 && (/subscription|not activated|no active plan/i.test(msg) || ([401, 402, 403].includes(st) && /activate|payment required/i.test(msg)))) type = 'noplan';
   else if (st === 503 || st === 529 || /high demand|overloaded|try again later|temporarily unavailable|capacity/i.test(msg)) type = 'busy';
   else if (/limit:\s*0\b|free.?tier.*not|not available.*free|no longer available to new users/i.test(msg)) type = 'notfree';
@@ -713,8 +732,13 @@ function classify(e) {
     network: "couldn't be reached", timeout: 'stopped responding', empty: 'gave an empty answer', filtered: "was blocked by its provider's content filter", refused: 'refused to answer (most likely because of the topic)', error: 'ran into an error',
   };
   // A daily/monthly quota won't come back soon; a per-second/minute rate limit will.
-  const daily = type === 'notfree' || (type === 'limit' && /day|daily|month|quota|exhaust|credits|limit:\s*0|86400/i.test(msg));
-  return { type, daily, label: labels[type], detail: msg.slice(0, 400) };
+  // (Careful: Groq's per-minute messages end with "Upgrade … today", so "day" alone means nothing.)
+  const perMinute = /per minute|PerMinute|\bO?TPM\b|\bRPM\b/i.test(msg) && !/per day|PerDay|\bTPD\b|\bRPD\b/i.test(msg);
+  const daily = type === 'notfree' || (type === 'limit' && !perMinute && /per day|PerDay|\bdaily\b|\bTPD\b|\bRPD\b|per month|monthly|quota|exhaust|credits|limit:\s*0|86400/i.test(msg));
+  // How long the provider says to wait ("try again in 11.7s", "1m2.5s", "retryDelay": "12s").
+  const w = msg.match(/(?:try again|retry) in\s*(?:(\d+)m)?\s*([\d.]+)\s*s/i) || msg.match(/retry.?delay"?\s*[:=]\s*"?([\d.]+)s/i);
+  const wait = w ? Math.round(((w.length > 2 && w[1] ? +w[1] * 60 : 0) + +(w.length > 2 ? w[2] : w[1])) * 1000) : (e.retryAfter ? e.retryAfter * 1000 : 0);
+  return { type, daily, wait, label: labels[type], detail: msg.slice(0, 400) };
 }
 
 // ---------------------------------------------------------------- prompts
@@ -1149,12 +1173,16 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       // A short rate limit (too many requests per second/minute): wait a moment and try the same model again.
       if (((f.type === 'limit' && !f.daily) || f.type === 'busy' || (f.type === 'toolarge' && err.status === 429)) && rateRetries < 2) {
         rateRetries++;
+        // Wait as long as the provider asked (up to a minute), never less than our own short pause.
+        const ms = Math.min(65000, Math.max(4000 * rateRetries, (f.wait || 0) + 800));
+        if (ms > 6000) turn.notes.push(`${target.name} hit a per-minute limit, so MAGI waited ${Math.round(ms / 1000)} seconds and asked again.`);
         turn.text = ''; turn.status = 'streaming'; patch(rec, turn);
-        await new Promise(r => setTimeout(r, 4000 * rateRetries));
+        await new Promise(r => setTimeout(r, ms));
         continue;
       }
       // An empty answer is often a one-off: ask the same model once more before giving up on it.
       if (f.type === 'empty' && emptyRetries++ < 1) { turn.text = ''; continue; }
+      if (f.type === 'empty') { rec.emptyProv = rec.emptyProv || {}; rec.emptyProv[target.provider] = (rec.emptyProv[target.provider] || 0) + 1; }
       turn.status = 'waiting'; refresh(rec);
       let d;
       if (opts.noReplace) d = { action: 'drop', auto: true }; // a seat chosen on purpose (e.g. Unfiltered) is never swapped for another model
@@ -1198,7 +1226,9 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
  *  that rule off). Order: after a refusal or filter block, an uncensored model if you have one; a well-known
  *  model; then any other model. Only when none is left does the seat stay empty. */
 function autoPick(rec, target, f, sameFilter) {
-  const base = candidatesFor(rec, target).filter(m => !(sameFilter && m.provider === target.provider));
+  // A provider whose models keep answering with nothing in this run isn't used for replacements (GitHub: after one).
+  const emptyish = p => (rec.emptyProv?.[p] || 0) >= (p === 'github' ? 1 : 2);
+  const base = candidatesFor(rec, target).filter(m => !(sameFilter && m.provider === target.provider) && !emptyish(m.provider));
   if (!base.length) return null;
   if (target.idx === 'M') return base[0];
   const div = diverseOnly(rec, base);
