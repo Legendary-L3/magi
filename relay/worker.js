@@ -21,7 +21,7 @@ const ALLOWED_ORIGINS = ['https://legendary-l3.github.io'];
 
 const UPSTREAM = 'https://models.github.ai';
 const GITHUB_PATHS = /^\/(inference\/chat\/completions|catalog\/models)$/;
-const RELAY_VERSION = 4;
+const RELAY_VERSION = 5;
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
 const MAX_HTML = 400000; // characters of page source sent back to MAGI
 // Files that should never be public on a website. Checked only when you say the site is yours.
@@ -70,6 +70,9 @@ export default {
     const auth = request.headers.get('Authorization');
     if (!auth) return json(401, { error: { message: 'Missing GitHub token.' } }, cors);
 
+    // The request is read in full first and sent with its length: passed on as a stream, GitHub can
+    // receive it empty and answer just "OK".
+    const body = request.method === 'POST' ? await request.text() : undefined;
     const upstream = await fetch(UPSTREAM + url.pathname + url.search, {
       method: request.method,
       headers: {
@@ -78,8 +81,15 @@ export default {
         'Accept': request.headers.get('Accept') || 'application/json',
         'X-GitHub-Api-Version': '2022-11-28',
       },
-      body: request.method === 'POST' ? request.body : undefined,
+      body,
     });
+
+    // A "success" that is neither JSON nor a stream is not an answer: report what came back.
+    const ctype = upstream.headers.get('Content-Type') || '';
+    if (upstream.ok && !/json|event-stream/i.test(ctype)) {
+      const got = (await upstream.text()).slice(0, 300);
+      return json(502, { error: { message: `GitHub answered ${upstream.status} ${ctype || '(no type)'} "${got}" instead of a reply (relay ${RELAY_VERSION} sent ${body?.length ?? 0} characters; GitHub request ${upstream.headers.get('X-GitHub-Request-Id') || '?'}).` } }, cors);
+    }
 
     // Stream GitHub's answer straight back, with the browser headers added.
     const headers = new Headers(upstream.headers);

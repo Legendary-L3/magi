@@ -1,5 +1,5 @@
 // MAGI service worker: makes the app open offline. API calls are never cached.
-const CACHE = 'magi-v50';
+const CACHE = 'magi-v51';
 const ASSETS = ['./', './index.html', './app.js', './assess.js', './sandbox.html', './styles.css', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 

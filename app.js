@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.50';
+const APP_VERSION = '1.51';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -624,12 +624,12 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
   runSignal?.addEventListener('abort', onAbort);
   // Give up if no words (or visible thinking) arrive for 90s, or the whole reply takes over 5 minutes.
   // Keep-alive pings like OpenRouter's ": PROCESSING" don't count as progress.
-  let idle, timedOut = '', reader = null;
+  let idle, timedOut = '', reader = null, thoughtAt = 0;
   const startedAt = Date.now();
   const bump = () => {
     clearTimeout(idle);
     const left = Math.min(90000, 300000 - (Date.now() - startedAt));
-    idle = setTimeout(() => { timedOut = left < 90000 ? 'Took longer than 5 minutes' : 'No response for 90 seconds'; ctrl.abort(); reader?.cancel().catch(() => {}); }, Math.max(left, 1000));
+    idle = setTimeout(() => { timedOut = left < 90000 ? 'Took longer than 5 minutes' : thoughtAt ? `Thought for ${Math.round((Date.now() - startedAt) / 1000)} seconds without writing an answer` : 'No response for 90 seconds'; ctrl.abort(); reader?.cancel().catch(() => {}); }, Math.max(left, 1000));
   };
   return (async () => {
     if (!key && !P.custom) { const e = new Error(`No ${P.short} API key saved`); e.status = 401; throw e; }
@@ -674,7 +674,7 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
         const d = delta.content;
         if (d) { full += d; onDelta(d); bump(); }
         else if (delta.reasoning || delta.reasoning_content) {
-          thought = true; opts.onThinking?.();
+          thought = true; thoughtAt = thoughtAt || Date.now(); opts.onThinking?.();
           if (!full && Date.now() - startedAt < 150000) bump(); // thinking counts as progress, but not forever
         }
       }
@@ -708,6 +708,17 @@ function logEv(rec, m) {
   const log = (rec.log = rec.log || []);
   log.push([Math.round((Date.now() - rec.createdAt) / 1000), String(m).slice(0, 700)]);
   if (log.length > 3000) log.splice(0, log.length - 3000);
+}
+/** Cuts the middle out of the longest message so the whole request fits in maxChars. */
+function fitMsgs(msgs, maxChars) {
+  const over = msgChars(msgs) - maxChars; if (over <= 0) return msgs;
+  let i = -1, len = 0;
+  msgs.forEach((m, k) => { if (typeof m.content === 'string' && m.content.length > len) { len = m.content.length; i = k; } });
+  if (i < 0 || len < over + 2000) return msgs;
+  const t = msgs[i].content, keep = len - over - 120, head = Math.floor(keep * 0.6);
+  const out = msgs.slice();
+  out[i] = { ...msgs[i], content: t.slice(0, head) + `\n\n[… ${(len - keep).toLocaleString()} characters cut here to fit this model's free limit …]\n\n` + t.slice(len - (keep - head)) };
+  return out;
 }
 const msgChars = msgs => msgs.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : (m.content || []).reduce((k, x) => k + (x.text?.length || 0), 0)), 0);
 function logRoster(rec, why = 'start') {
@@ -751,7 +762,8 @@ function classify(e) {
   // How long the provider says to wait ("try again in 11.7s", "1m2.5s", "retryDelay": "12s").
   const w = msg.match(/(?:try again|retry) in\s*(?:(\d+)m)?\s*([\d.]+)\s*s/i) || msg.match(/retry.?delay"?\s*[:=]\s*"?([\d.]+)s/i);
   const wait = w ? Math.round(((w.length > 2 && w[1] ? +w[1] * 60 : 0) + +(w.length > 2 ? w[2] : w[1])) * 1000) : (e.retryAfter ? e.retryAfter * 1000 : 0);
-  return { type, daily, wait, label: labels[type], detail: msg.slice(0, 400) };
+  const lr = msg.match(/Limit:?\s*(\d+)[^]{0,40}?Requested:?\s*(\d+)/i);
+  return { type, daily, wait, label: labels[type], detail: msg.slice(0, 400), limitTok: lr ? +lr[1] : 0, reqTok: lr ? +lr[2] : 0 };
 }
 
 // ---------------------------------------------------------------- prompts
@@ -1136,9 +1148,10 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
     refresh(rec);
     const started = Date.now();
     try {
-      const msgs = buildMsgs();
+      let msgs = buildMsgs();
+      if (turn.maxChars) msgs = fitMsgs(msgs, turn.maxChars);
       if (!rec.log?.length) logRoster(rec);
-      logEv(rec, `${target.label} · ${target.name} (${target.provider}) · ${where}: asking (${msgChars(msgs).toLocaleString()} characters${turn.compact ? ', shortened' : ''}${turn.nudge ? ', with a nudge' : ''})`);
+      logEv(rec, `${target.label} · ${target.name} (${target.provider}) · ${where}: asking (${msgChars(msgs).toLocaleString()} characters${turn.maxChars ? ', cut to fit' : turn.compact ? ', shortened' : ''}${turn.nudge ? ', with a nudge' : ''})`);
       if (turn.nudge) { const last = msgs[msgs.length - 1]; msgs[msgs.length - 1] = { ...last, content: last.content + '\n\n' + turn.nudge }; }
       const tctrl = new AbortController();
       const runSig = S.run.ctrl.signal, link = () => tctrl.abort();
@@ -1189,6 +1202,16 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         turn.compact = true;
         turn.notes.push(`${target.name}'s free limit couldn't fit the full transcript, so it got a shortened one.`);
         continue;
+      }
+      // Still too big, and the provider said its limit: cut the material to fit that limit, once.
+      if (f.type === 'toolarge' && !turn.maxChars && f.limitTok && f.reqTok > f.limitTok) {
+        const now = msgChars(buildMsgs()), fit = Math.floor(now * (f.limitTok * 0.7) / f.reqTok);
+        if (fit >= 8000) {
+          turn.maxChars = fit;
+          logEv(rec, `${target.label}: still too big (${f.reqTok} of ${f.limitTok} tokens), cutting the material to ${fit.toLocaleString()} characters`);
+          turn.notes.push(`${target.name}'s free limit is small (${f.limitTok.toLocaleString()} tokens a minute), so it read a cut-down version of the material.`);
+          continue;
+        }
       }
       // A short rate limit (too many requests per second/minute): wait a moment and try the same model again.
       if (((f.type === 'limit' && !f.daily) || f.type === 'busy' || (f.type === 'toolarge' && err.status === 429)) && rateRetries < 2) {
@@ -2072,7 +2095,7 @@ function relayStatusHTML() {
   const r = S.settings.relayInfo;
   if (!relayURL()) return '<span class="muted">Not set up</span>';
   if (!r) return '<span class="muted">Not checked yet</span>';
-  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'} ${r.image ? '<span class="ok">✓ Pictures</span>' : '<span class="err">✗ Pictures</span>'} ${r.webchat ? '<span class="ok">✓ Website chat</span>' : '<span class="err">✗ Website chat</span>'}`;
+  if (r.version >= 2) return `<span class="ok">✓ Page checks</span> ${r.render ? '<span class="ok">✓ Screenshots</span>' : '<span class="err">✗ Screenshots</span>'} ${r.image ? '<span class="ok">✓ Pictures</span>' : '<span class="err">✗ Pictures</span>'} ${r.webchat ? '<span class="ok">✓ Website chat</span>' : '<span class="err">✗ Website chat</span>'}${r.version < 5 ? ` <span class="err">Relay ${r.version}: update to 5 for GitHub models</span>` : ` <span class="muted">(relay ${r.version})</span>`}`;
   if (r.version === 1) return '<span class="err">Needs updating</span>';
   return `<span class="err">✗ ${esc(r.error || 'Not reachable')}</span>`;
 }
@@ -3809,14 +3832,14 @@ const canFill = rec => S.run?.rec === rec && (!rec.kind || rec.kind === 'debate'
 function fillSeats(rec) {
   const empty = rec.seats.filter(s => s.status === 'dropped');
   if (!empty.length) return toast('No empty seats');
-  const known = m => m.score >= 60;
-  const lists = empty.map(seat => { const all = candidatesFor(rec, seat); return [...all.filter(m => !m.dupOf && known(m)), ...all.filter(m => !m.dupOf && !known(m)), ...all.filter(m => m.dupOf)]; });
-  const taken = new Set(), pick = lists.map(l => { const m = l.find(x => !taken.has(ref(x))); if (m) taken.add(ref(m)); return m ? ref(m) : ''; });
+  const known = m => m.score >= 60, emptyish = m => (rec.emptyProv?.[m.provider] || 0) >= 1;
+  const lists = empty.map(seat => { const all = candidatesFor(rec, seat), ok = all.filter(m => !emptyish(m)); return [...ok.filter(m => !m.dupOf && known(m)), ...ok.filter(m => !m.dupOf && !known(m)), ...ok.filter(m => m.dupOf), ...all.filter(emptyish)]; });
+  const taken = new Set(), pick = lists.map(l => { const m = l.find(x => !taken.has(ref(x)) && !emptyish(x)); if (m) taken.add(ref(m)); return m ? ref(m) : ''; });
   const el = $('#modal');
   el.innerHTML = `<div class="sheet"><h3>➕ Fill empty seats</h3>
     <p class="small muted" style="margin-top:0">${rec.seats.filter(s => s.status === 'active').length} of ${rec.seats.length} seats are still in. A new model reads everything so far and joins from the next ${rec.kind === 'build' ? 'turn' : 'round'}. Models that already failed in this run aren't offered.</p>
     <div class="stack">${empty.map((seat, i) => `<label class="small muted"><b style="color:${seat.color}">${esc(seat.label)}</b> (was ${esc(seat.name)})
-      ${lists[i].length ? `<select data-fill="${i}" style="margin-top:4px">${lists[i].map(m => `<option value="${esc(ref(m))}"${ref(m) === pick[i] ? ' selected' : ''}>${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${m.dupOf ? ` same company as ${esc(m.dupOf)}` : !known(m) ? ' (little-known)' : ''}</option>`).join('')}<option value=""${pick[i] ? '' : ' selected'}>Leave empty</option></select>` : '<div>No free model is left to offer.</div>'}</label>`).join('')}
+      ${lists[i].length ? `<select data-fill="${i}" style="margin-top:4px">${lists[i].map(m => `<option value="${esc(ref(m))}"${ref(m) === pick[i] ? ' selected' : ''}>${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${emptyish(m) ? ` ⚠ ${esc(prov(m.provider).short)} gave empty answers in this run` : m.dupOf ? ` same company as ${esc(m.dupOf)}` : !known(m) ? ' (little-known)' : ''}</option>`).join('')}<option value=""${pick[i] ? '' : ' selected'}>Leave empty</option></select>` : '<div>No free model is left to offer.</div>'}</label>`).join('')}
       <button class="btn primary block" data-f="go">Bring them in</button><button class="btn block" data-f="cancel">Cancel</button></div></div>`;
   el.classList.remove('hidden');
   el.onclick = e => {
