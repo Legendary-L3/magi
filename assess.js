@@ -602,11 +602,11 @@ function assessHTML(rec) {
   const sc = rec.scores && Object.keys(rec.scores).length ? rec.scores : computeScores(rec);
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · ⚖️ assess · ${rec.depth === 'thorough' ? 'thorough' : 'quick'} · ${rec.tasks.length} tasks</div>
     <div class="q">${esc(rec.question)}</div>
-    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}</span>`).join('')}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}${sstHTML(rec, s)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Reporter: ${esc(rec.moderator.name)}</span>` : ''}</div>
     <div class="small muted" style="margin-top:6px">Judges never score their own answers or their own company's. Answers are shown to them without names, in random order.</div></div>`;
   const actions = [];
-  if (!running) actions.push('<button class="btn" data-act="share">Share</button>', `<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`, '<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
+  if (!running) actions.push('<button class="btn" data-act="share">Share</button>', `<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`, '<button class="btn" data-act="reask">✎ Edit &amp; redo</button>', '<button class="btn" data-act="diag">🩺 Diagnostics</button>');
   if (actions.length) h += `<div class="actions top">${actions.join('')}</div>`;
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
   if (running) {
@@ -652,7 +652,7 @@ function assessHTML(rec) {
     h += `<div class="round-h">${esc(r.title)}</div>`;
     h += r.turns.map(t => turnHTML(t) + (t.key ? `<div class="small muted" style="margin:-6px 0 10px 4px">Unmasked: ${esc(t.key)}</div>` : '')).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  if (running) h += stickyHTML(rec, 'Stop');
   return h;
 }
 const scoreCls = v => v == null ? '' : v >= 80 ? 'good' : v >= 50 ? 'mid' : 'low';

@@ -327,3 +327,5 @@ table.board td, table.board th { padding-left: 3px; padding-right: 3px; }
 .tbox.sel-input { border-color: #3b82f6; background: #3b82f677; border-width: 3px; }
 .tbox.sel-send { border-color: #22c55e; background: #22c55e77; border-width: 3px; }
 .linkbtn { background: none; border: 0; color: var(--accent, #6ea8ff); padding: 0; font: inherit; text-decoration: underline; cursor: pointer; }
+/* seat status on the chips */
+.chip .sst { opacity: .75; font-size: .92em; white-space: nowrap; }

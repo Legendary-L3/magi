@@ -84,6 +84,12 @@ Save or share any version, pick a different draft with **★ Use**, or tap **Ano
 
 **Use my words exactly:** with this switch on, no AI rewrites your prompt. The image model draws your exact words three times, the models that can see score the takes, and the best one is redrawn at full quality with the same words. With a persona, MAGI adds one sentence (same person as the reference, clothed and platform-safe). The image model's own safety filter still applies; a refusal is shown, never quietly worked around. With it off, the AI art directors turn your idea into detailed prompts, and they may change or tone down details.
 
+**Seat status:** the seat list at the top shows what each seat is doing now: the round, then *writing*, *thinking*, *waiting for reply*, a limit countdown, ✓, or *left*.
+
+**➕ Fill seats:** when a seat drops out during a run, this button lets you put another model in its place (from a company not already at the table). It joins from the next round on. When fewer than 3 seats remain, the button is highlighted. After a run, **✎ Edit & redo** starts again with a fresh table.
+
+**🩺 Diagnostics:** saves a .json file with everything about a run: the event log, every error, waits and replacement decisions, and your settings. Keys and tokens are removed. Send it to whoever is helping you fix MAGI.
+
 **👤 Personas:** save a made-up adult character (name, looks, caption voice and 1–3 reference pictures you frame with a crop tool, or tap **👤 Make persona** on a picture MAGI made). Pick the persona on the Create screen and every concept, draft and final keeps the same face and body: the reference goes to the image model, the critics compare each draft against it, and a model that can see checks the result ("Same person: 9/10", or a ⚠ when it drifts). Persona pictures stay platform-safe (clothed; swimwear and fitness wear are fine). Use only pictures of the made-up character, never of a real person.
 
 **✎ Edit** any picture: describe the change (outfit, background, pose, light), the art director turns it into a precise edit instruction, and FLUX.2 redraws it from the original (Fast ≈ 115 units, Best ≈ 1,700).

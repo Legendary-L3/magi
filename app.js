@@ -50,7 +50,7 @@ const PROVIDERS = {
     gives: 'Mistral models (PAID ONLY, optional)',
   },
 };
-const APP_VERSION = '1.49';
+const APP_VERSION = '1.50';
 const SEAT_COLORS = ['#4fc3f7', '#ffb74d', '#81e6a0', '#f48fb1'];
 const MOD_COLOR = '#b9a3ff';
 const LENGTHS = { short: 150, normal: 250, long: 400 };
@@ -703,6 +703,19 @@ function chatOnce(target, messages, onDelta, runSignal, opts = {}) {
   }).finally(() => { clearTimeout(idle); runSignal?.removeEventListener('abort', onAbort); });
 }
 
+// ---------------------------------------------------------------- run log (for 🩺 Diagnostics)
+function logEv(rec, m) {
+  const log = (rec.log = rec.log || []);
+  log.push([Math.round((Date.now() - rec.createdAt) / 1000), String(m).slice(0, 700)]);
+  if (log.length > 3000) log.splice(0, log.length - 3000);
+}
+const msgChars = msgs => msgs.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : (m.content || []).reduce((k, x) => k + (x.text?.length || 0), 0)), 0);
+function logRoster(rec, why = 'start') {
+  logEv(rec, `${why}: MAGI ${APP_VERSION}, ${rec.kind || 'debate'}, ${rec.rounds} rounds, auto-replace ${rec.autoReplace ? 'on' : 'off'}, different companies ${rec.diverse === false ? 'off' : 'on'}`);
+  for (const x of [...rec.seats, ...(rec.moderator ? [rec.moderator] : [])]) logEv(rec, `${why}: ${x.label} = ${x.name} (${x.provider}, ${x.maker || '?'}, ${x.status})`);
+  for (const n of rec.notices || []) logEv(rec, `${why} notice: ${n}`);
+}
+
 /** A short reply that only declines ("I'm sorry, but I can't help with that") is a refusal, not an answer. */
 function isRefusal(t) {
   return t.length < 600 && /^\W*(I['’]m sorry|I am sorry|Sorry|I can(?:no|['’])t|I cannot|I won['’]t|I will not|I['’]m (?:not able|unable)|I am (?:not able|unable)|As an AI|Unfortunately,? I (?:can|am))/i.test(t)
@@ -931,15 +944,17 @@ async function startFollowUp(parent) {
   // Same panel where possible; a seat whose model is no longer available gets a new one.
   const notices = [], exclude = new Set(), makers = new Set(), prov = {};
   const seats = [];
-  const keep = parent.seats.map(s => findModel(s.ref));
+  // Seats that left the earlier run, or whose model is resting after a failure, get a fresh model.
+  const keep = parent.seats.map(s => { const m = findModel(s.ref); return m && s.status !== 'dropped' && !benched(s.ref) && !(parent.failedRefs || []).includes(s.ref) ? m : null; });
   keep.forEach(m => { if (m) { exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1; } });
+  for (const r of parent.failedRefs || []) exclude.add(r); // never bring back a model that failed in the earlier run
   parent.seats.forEach((s, i) => {
     let m = keep[i];
     if (!m) {
       m = rankModels({ exclude, makers, providers: prov })[0];
       if (!m) return;
       exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1;
-      notices.push(`${s.label}: ${s.name} isn't available right now, so ${m.name} takes its seat.`);
+      notices.push(`${s.label}: ${s.name} ${s.status === 'dropped' || (parent.failedRefs || []).includes(s.ref) ? 'failed in the earlier run' : "isn't available right now"}, so ${m.name} takes its seat.`);
     }
     seats.push(seatFromModel(m, s.idx));
   });
@@ -947,7 +962,7 @@ async function startFollowUp(parent) {
     if (btn) { btn.disabled = false; btn.textContent = 'Ask the panel'; }
     return toast('Not enough models are available right now. Try again later.', 4000);
   }
-  let mod = parent.moderator && findModel(parent.moderator.ref);
+  let mod = parent.moderator && !(parent.failedRefs || []).includes(parent.moderator.ref) && !benched(parent.moderator.ref) ? findModel(parent.moderator.ref) : null;
   if (!mod || makers.has(mod.maker)) mod = moderatorRank(exclude, makers)[0] || mod || rankModels()[0];
   const rec = {
     id: uid(), createdAt: Date.now(), question: q,
@@ -1122,6 +1137,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
     const started = Date.now();
     try {
       const msgs = buildMsgs();
+      if (!rec.log?.length) logRoster(rec);
+      logEv(rec, `${target.label} · ${target.name} (${target.provider}) · ${where}: asking (${msgChars(msgs).toLocaleString()} characters${turn.compact ? ', shortened' : ''}${turn.nudge ? ', with a nudge' : ''})`);
       if (turn.nudge) { const last = msgs[msgs.length - 1]; msgs[msgs.length - 1] = { ...last, content: last.content + '\n\n' + turn.nudge }; }
       const tctrl = new AbortController();
       const runSig = S.run.ctrl.signal, link = () => tctrl.abort();
@@ -1140,7 +1157,8 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       if (isRefusal(clean)) { const e = new Error('Refused: ' + clean.slice(0, 200)); e.kind = 'refused'; throw e; }
       // A reply that misses the brief (e.g. repeats itself word for word) gets one second chance with a clear instruction.
       const why = !turn.nudge && opts.validate?.(clean);
-      if (why) { turn.nudge = why.prompt; turn.notes.push(why.note); continue; }
+      if (why) { logEv(rec, `${target.label}: reply missed the brief, asked again (${why.note})`); turn.nudge = why.prompt; turn.notes.push(why.note); continue; }
+      logEv(rec, `${target.label} · ${target.name}: answered, ${clean.length.toLocaleString()} characters in ${((Date.now() - started) / 1000).toFixed(1)} s`);
       turn.text = clean; turn.status = 'done';
       refresh(rec); DB.put(rec).catch(() => {});
       return true;
@@ -1155,6 +1173,7 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         return false;
       }
       const f = classify(err);
+      logEv(rec, `${target.label} · ${target.name} (${target.provider}) · ${where}: FAILED after ${((Date.now() - started) / 1000).toFixed(1)} s · ${f.type}${f.daily ? ' (daily)' : ''} · status ${err.status || '-'} · ${f.detail}`);
       rec.providerFails = rec.providerFails || {};
       // Usage limits at OpenRouter and Mistral apply to the whole account, so one limit rules out the provider.
       const accountWide = f.type === 'limit' && f.daily && (target.provider === 'openrouter' || target.provider === 'mistral');
@@ -1166,6 +1185,7 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
       }
       // Request too big for this model's free limit: shorten the transcript and try the same model again.
       if (f.type === 'toolarge' && !turn.compact) {
+        logEv(rec, `${target.label}: retrying with a shortened transcript`);
         turn.compact = true;
         turn.notes.push(`${target.name}'s free limit couldn't fit the full transcript, so it got a shortened one.`);
         continue;
@@ -1175,13 +1195,16 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         rateRetries++;
         // Wait as long as the provider asked (up to a minute), never less than our own short pause.
         const ms = Math.min(65000, Math.max(4000 * rateRetries, (f.wait || 0) + 800));
+        logEv(rec, `${target.label}: waiting ${Math.round(ms / 1000)} s (short limit), then asking ${target.name} again`);
+        turn.waitUntil = Date.now() + ms;
         if (ms > 6000) turn.notes.push(`${target.name} hit a per-minute limit, so MAGI waited ${Math.round(ms / 1000)} seconds and asked again.`);
         turn.text = ''; turn.status = 'streaming'; patch(rec, turn);
         await new Promise(r => setTimeout(r, ms));
+        turn.waitUntil = 0;
         continue;
       }
       // An empty answer is often a one-off: ask the same model once more before giving up on it.
-      if (f.type === 'empty' && emptyRetries++ < 1) { turn.text = ''; continue; }
+      if (f.type === 'empty' && emptyRetries++ < 1) { logEv(rec, `${target.label}: empty answer, asking the same model once more`); turn.text = ''; continue; }
       if (f.type === 'empty') { rec.emptyProv = rec.emptyProv || {}; rec.emptyProv[target.provider] = (rec.emptyProv[target.provider] || 0) + 1; }
       turn.status = 'waiting'; refresh(rec);
       let d;
@@ -1192,10 +1215,12 @@ async function runTurn(rec, target, turn, buildMsgs, n, opts = {}) {
         const sameFilter = f.type === 'filtered' || (f.type === 'empty' && target.provider === 'github');
         const cand = autoTries++ < 5 ? autoPick(rec, target, f, sameFilter) : null;
         d = cand ? { action: 'replace', model: cand, auto: true } : { action: 'drop', auto: true };
+        if (!cand) { const all = candidatesFor(rec, target); logEv(rec, `${target.label}: no automatic replacement. Candidates ${all.length}: ${all.slice(0, 12).map(m => `${m.name} [${m.provider}, score ${m.score}${m.dupOf ? ', same company as ' + m.dupOf : ''}]`).join('; ') || 'none'}. Providers ruled out this run: ${JSON.stringify(rec.providerFails || {})}; empty answers: ${JSON.stringify(rec.emptyProv || {})}; failed models: ${rec.failedRefs.length}`); }
       } else {
         d = await askUser(rec, target, where, f);
       }
       if (d.action === 'stop' || !S.run || S.run.stopped) { turn.status = 'stopped'; refresh(rec); return false; }
+      logEv(rec, `${target.label}: decision ${d.action}${d.model ? ' → ' + d.model.name + ' (' + d.model.provider + ')' : ''}${d.auto ? ' (automatic)' : ' (you chose)'}`);
       if (d.action === 'retry') { turn.notes.push(`${target.name} ${f.label}. Trying again.`); (turn.errors = turn.errors || []).push(`${target.name}: ${f.detail}`); continue; }
       rec.failedRefs.push(target.ref);
       if (f.type !== 'auth' && f.type !== 'noplan') bench(target.ref, f);
@@ -1333,19 +1358,21 @@ function currentAuthor(rec) {
 /** Same panel as a debate where possible; a seat whose model is gone gets a new one. Moderator from another company. */
 function pickPanel(parent) {
   const notices = [], exclude = new Set(), makers = new Set(), prov = {}, seats = [];
-  const keep = parent.seats.map(s => findModel(s.ref));
+  // Seats that left the earlier run, or whose model is resting after a failure, get a fresh model.
+  const keep = parent.seats.map(s => { const m = findModel(s.ref); return m && s.status !== 'dropped' && !benched(s.ref) && !(parent.failedRefs || []).includes(s.ref) ? m : null; });
   keep.forEach(m => { if (m) { exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1; } });
+  for (const r of parent.failedRefs || []) exclude.add(r); // never bring back a model that failed in the earlier run
   parent.seats.forEach((s, i) => {
     let m = keep[i];
     if (!m) {
       m = rankModels({ exclude, makers, providers: prov })[0];
       if (!m) return;
       exclude.add(ref(m)); makers.add(m.maker); prov[m.provider] = (prov[m.provider] || 0) + 1;
-      notices.push(`${s.label}: ${s.name} isn't available right now, so ${m.name} takes its seat.`);
+      notices.push(`${s.label}: ${s.name} ${s.status === 'dropped' || (parent.failedRefs || []).includes(s.ref) ? 'failed in the earlier run' : "isn't available right now"}, so ${m.name} takes its seat.`);
     }
     seats.push(seatFromModel(m, s.idx));
   });
-  let mod = parent.moderator && findModel(parent.moderator.ref);
+  let mod = parent.moderator && !(parent.failedRefs || []).includes(parent.moderator.ref) && !benched(parent.moderator.ref) ? findModel(parent.moderator.ref) : null;
   if (!mod || makers.has(mod.maker)) mod = moderatorRank(exclude, makers)[0] || mod || null;
   return { seats, notices, mod };
 }
@@ -1690,10 +1717,11 @@ function buildHTML(rec) {
   let h = `<div class="card qcard"><div class="small muted">${fmtDate(rec.createdAt)} · 🛠 build · ${laps} rewrite lap${laps > 1 ? 's' : ''} + review${rec.devil ? ' · red team' : ''}</div>
     ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ ${rec.fromValidate ? 'Fixing' : 'Built from'}: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q">${esc(rec.question)}</div>
-    <div class="chips">${(rec.order || rec.seats.map(s => s.idx)).map(i => rec.seats.find(s => s.idx === i)).filter(Boolean).map((s, k) => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${k + 1}. ${esc(s.label)}: ${esc(s.name)}${rec.devil && s.idx === rec.devilIdx ? ' (red team)' : ''}</span>`).join('')}
+    <div class="chips">${(rec.order || rec.seats.map(s => s.idx)).map(i => rec.seats.find(s => s.idx === i)).filter(Boolean).map((s, k) => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${k + 1}. ${esc(s.label)}: ${esc(s.name)}${rec.devil && s.idx === rec.devilIdx ? ' (red team)' : ''}${sstHTML(rec, s)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Editor: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  h += fewSeatsHTML(rec);
   h += briefingHTML(rec);
   const s = rec.summary, doc = finalDocOf(rec);
   const finished = s?.status === 'done' && rec.finalDoc;
@@ -1731,7 +1759,7 @@ function buildHTML(rec) {
   if (!running) {
     if (!finished && currentDoc(rec)) actions.push(`<button class="btn" data-act="finishBuild">Write final version now</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>', '<button class="btn" data-act="diag">🩺 Diagnostics</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the team got there</div>`;
@@ -1739,7 +1767,7 @@ function buildHTML(rec) {
     h += `<div class="round-h">${r.kind === 'review' ? 'Review' : 'Lap ' + r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(t => turnHTML(t.version ? { ...t, label: `${t.label} · v${t.version}` } : t)).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop build</button></div>`;
+  if (running) h += stickyHTML(rec, 'Stop build');
   return h;
 }
 /** After each render: copy buttons on code blocks, tick boxes in checklist mode. */
@@ -2509,7 +2537,7 @@ function validateHTML(rec) {
     ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ From build: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q"><a href="${esc(rec.url)}" target="_blank" rel="noopener">${esc(rec.url)}</a></div>
     ${rec.purpose ? `<div class="small muted" style="margin-top:4px">${esc(rec.purpose)}</div>` : ''}
-    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${s.idx === rec.devilIdx ? (rec.presence ? ' (critic)' : ' (red team)') : ''}${rec.evidence?.render?.screenshot && canSee(s) ? ' 👁' : ''}</span>`).join('')}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${s.idx === rec.devilIdx ? (rec.presence ? ' (critic)' : ' (red team)') : ''}${rec.evidence?.render?.screenshot && canSee(s) ? ' 👁' : ''}${sstHTML(rec, s)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
@@ -2528,7 +2556,7 @@ function validateHTML(rec) {
     else if (rec.feed.some(r => r.turns.some(t => t.status === 'done'))) actions.push(`<button class="btn" data-act="summarize">Write report now</button>`);
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>', '<button class="btn" data-act="diag">🩺 Diagnostics</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
@@ -2540,7 +2568,7 @@ function validateHTML(rec) {
     h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  if (running) h += stickyHTML(rec, 'Stop');
   return h;
 }
 function validateSetupHTML() {
@@ -2951,7 +2979,7 @@ function createHTML(rec) {
     <div class="q">${esc(rec.question)}</div>
     ${rec.refs?.length ? `<div class="refs">${rec.refs.map(u => `<img src="${u}" alt="reference">`).join('')}</div>` : ''}
     ${rec.persona ? `<div class="small" style="margin:6px 0">👤 ${esc(rec.persona.name)}</div>` : ''}
-    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}</span>`).join('')}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${canSee(s) ? ' 👁' : ''}${sstHTML(rec, s)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Art director: ${esc(rec.moderator.name)}${canSee(rec.moderator) ? ' 👁' : ''}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->';
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
@@ -2962,7 +2990,7 @@ function createHTML(rec) {
     if (pick) actions.push('<button class="btn primary" data-act="imgAgain">🔁 Another version</button>', '<button class="btn" data-act="captions">✍️ Captions</button>');
     actions.push('<button class="btn" data-act="share">Share notes</button>');
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>', '<button class="btn" data-act="diag">🩺 Diagnostics</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (rec.feed.length) h += `<div class="round-h" style="margin-top:18px">How the panel got there</div>`;
@@ -2970,7 +2998,7 @@ function createHTML(rec) {
     h += `<div class="round-h">Step ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop</button></div>`;
+  if (running) h += stickyHTML(rec, 'Stop');
   return h;
 }
 function createSetupHTML() {
@@ -3740,6 +3768,118 @@ document.addEventListener('visibilitychange', () => {
   else if (S.run) wakeLock(true);
 });
 
+// ---------------------------------------------------------------- seat status (on the chips at the top)
+const ROUND_NAME = r => r.kind === 'pass' ? `Lap ${r.n}` : r.kind === 'review' ? 'Review' : r.kind === 'judging' ? 'Judging' : r.kind === 'critique' ? 'Critique' : r.kind === 'concepts' ? 'Concepts' : r.kind === 'check' ? 'Check' : `Rnd ${r.n}`;
+function seatStatus(rec, s) {
+  if (s.status === 'dropped') return 'left';
+  if (!S.run || S.run.rec !== rec) return '';
+  const last = rec.feed[rec.feed.length - 1];
+  if (s.joinedRound && (!last || s.joinedRound > last.n) && !rec.kind) return `joins Rnd ${s.joinedRound}`;
+  // Build: seats take turns, so a seat that hasn't written in this lap yet is in line.
+  if (last?.kind === 'pass' && !last.turns.some(t => t.seatIdx === s.idx)) return `${ROUND_NAME(last)} · in line`;
+  for (let i = rec.feed.length - 1; i >= 0; i--) {
+    const r = rec.feed[i], t = r.turns.find(x => x.seatIdx === s.idx);
+    if (!t) continue;
+    const where = ROUND_NAME(r);
+    if (t.status === 'streaming') {
+      if (t.waitUntil > Date.now()) return `${where} · limit, retry in ${Math.ceil((t.waitUntil - Date.now()) / 1000)}s`;
+      return `${where} · ${t.text ? 'writing' : t.thinking ? 'thinking' : 'waiting for reply'}`;
+    }
+    if (t.status === 'waiting') return `${where} · needs you`;
+    if (t.status === 'done') return `${where} ✓`;
+    if (t.status === 'dropped') return `${where} · skipped`;
+    return `${where} · ${t.status}`;
+  }
+  return 'in line';
+}
+const sstHTML = (rec, s) => { const t = seatStatus(rec, s); return `<span class="sst" data-sst="${esc(s.idx)}">${t ? ' · ' + esc(t) : ''}</span>`; };
+/** Update just the status text on the chips (called as words stream in, and every second while running). */
+function updateSeatStatus() {
+  const rec = S.current; if (!rec || S.tab !== 'debate' || !rec.seats) return;
+  for (const el of document.querySelectorAll('[data-sst]')) {
+    const s = rec.seats.find(x => String(x.idx) === el.dataset.sst); if (!s) continue;
+    const t = seatStatus(rec, s), v = t ? ' · ' + t : '';
+    if (el.textContent !== v) el.textContent = v;
+  }
+}
+setInterval(() => { if (S.run) updateSeatStatus(); }, 1000);
+
+// ---------------------------------------------------------------- fill empty seats (a seat left the run)
+const canFill = rec => S.run?.rec === rec && (!rec.kind || rec.kind === 'debate' || rec.kind === 'build') && rec.seats.some(s => s.status === 'dropped');
+function fillSeats(rec) {
+  const empty = rec.seats.filter(s => s.status === 'dropped');
+  if (!empty.length) return toast('No empty seats');
+  const known = m => m.score >= 60;
+  const lists = empty.map(seat => { const all = candidatesFor(rec, seat); return [...all.filter(m => !m.dupOf && known(m)), ...all.filter(m => !m.dupOf && !known(m)), ...all.filter(m => m.dupOf)]; });
+  const taken = new Set(), pick = lists.map(l => { const m = l.find(x => !taken.has(ref(x))); if (m) taken.add(ref(m)); return m ? ref(m) : ''; });
+  const el = $('#modal');
+  el.innerHTML = `<div class="sheet"><h3>➕ Fill empty seats</h3>
+    <p class="small muted" style="margin-top:0">${rec.seats.filter(s => s.status === 'active').length} of ${rec.seats.length} seats are still in. A new model reads everything so far and joins from the next ${rec.kind === 'build' ? 'turn' : 'round'}. Models that already failed in this run aren't offered.</p>
+    <div class="stack">${empty.map((seat, i) => `<label class="small muted"><b style="color:${seat.color}">${esc(seat.label)}</b> (was ${esc(seat.name)})
+      ${lists[i].length ? `<select data-fill="${i}" style="margin-top:4px">${lists[i].map(m => `<option value="${esc(ref(m))}"${ref(m) === pick[i] ? ' selected' : ''}>${m.dupOf ? '⚠ ' : ''}${esc(m.name)} · ${esc(m.maker)} (${esc(prov(m.provider).short)})${m.dupOf ? ` same company as ${esc(m.dupOf)}` : !known(m) ? ' (little-known)' : ''}</option>`).join('')}<option value=""${pick[i] ? '' : ' selected'}>Leave empty</option></select>` : '<div>No free model is left to offer.</div>'}</label>`).join('')}
+      <button class="btn primary block" data-f="go">Bring them in</button><button class="btn block" data-f="cancel">Cancel</button></div></div>`;
+  el.classList.remove('hidden');
+  el.onclick = e => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    if (b.dataset.f === 'go' && S.run?.rec === rec) {
+      const used = new Set(rec.seats.filter(s => s.status === 'active').map(s => s.ref));
+      empty.forEach((seat, i) => {
+        const r = el.querySelector(`[data-fill="${i}"]`)?.value; if (!r || used.has(r)) return;
+        const m = lists[i].find(x => ref(x) === r); if (!m) return;
+        const old = seat.name; used.add(r);
+        applyModel(seat, m); seat.status = 'active'; seat.joinedRound = rec.feed.length + 1; seat.replacing = old;
+        const msg = `${seat.label}: ${m.name} (${prov(m.provider).short}) joined, filling the seat ${old} left (you asked).`;
+        rec.rosterLog.push(msg); rec.notices.push(msg); logEv(rec, 'fill: ' + msg);
+      });
+      DB.put(rec).catch(() => {});
+    }
+    el.classList.add('hidden'); el.innerHTML = ''; render();
+  };
+}
+/** The bar that stays at the bottom while something runs. */
+function stickyHTML(rec, stopLabel) {
+  const left = rec.seats.filter(s => s.status === 'active').length;
+  return `<div class="sticky-actions">${canFill(rec) ? `<button class="btn${left < 3 ? ' primary' : ''}" data-act="fillSeats">➕ Fill seats (${rec.seats.length - left})</button>` : ''}<button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn" data-act="diag" aria-label="Diagnostics">🩺</button><button class="btn danger" data-act="stop">■ ${stopLabel}</button></div>`;
+}
+/** After a run that ended with few seats: how to run it again with a full table. */
+function fewSeatsHTML(rec) {
+  if (S.run?.rec === rec || !rec.seats?.length || (rec.kind && rec.kind !== 'debate' && rec.kind !== 'build')) return '';
+  const left = rec.seats.filter(s => s.status === 'active').length;
+  return left < Math.min(3, rec.seats.length) ? `<div class="notice">⚠ Only ${left} of ${rec.seats.length} seats were still in at the end. <b>✎ Edit &amp; redo</b> runs it again with a fresh table (models that failed rest for an hour, so others are picked). <b>🩺 Diagnostics</b> saves the details of what went wrong.</div>` : '';
+}
+
+// ---------------------------------------------------------------- 🩺 diagnostics export (for whoever fixes MAGI)
+function diagnostics(rec) {
+  const SECRET = new Set(['key', 'keys', 'ghToken', 'token', 'apiKey', 'authorization', 'Authorization', 'password']);
+  const clean = v => JSON.parse(JSON.stringify(v ?? null, (k, x) => {
+    if (SECRET.has(k)) return x ? '[removed]' : x;
+    if (typeof x === 'string' && x.startsWith('data:')) return `[picture, ${Math.round(x.length / 1365)} KB]`;
+    if (typeof x === 'string' && x.length > 20000) return x.slice(0, 3000) + `\n…[${x.length.toLocaleString()} characters in all]`;
+    return x;
+  }));
+  const st = S.settings;
+  return {
+    what: 'MAGI diagnostics: one run with its full event log (run.log: [seconds from start, event]), settings without keys, and the model catalog. API keys and tokens are removed.',
+    magi: APP_VERSION, exportedAt: new Date().toISOString(), userAgent: navigator.userAgent,
+    installed: matchMedia('(display-mode: standalone)').matches, online: navigator.onLine,
+    keysPresent: Object.fromEntries(Object.keys(PROVIDERS).map(p => [p, !!st.keys?.[p]])),
+    settings: clean({ ...st, keys: undefined, ghToken: undefined, custom: (st.custom || []).map(c => ({ name: c.name, base: c.base, models: c.models, hasKey: !!c.key })) }),
+    catalog: { fetchedAt: S.catalog.fetchedAt, providers: Object.fromEntries(Object.entries(S.catalog.providers || {}).map(([p, v]) => [p, { ok: v.ok, at: v.at, error: v.error, models: (v.models || []).length }])) },
+    resting: Object.fromEntries(Object.entries(S.catalog.bad || {}).filter(([, b]) => b.until > Date.now()).map(([r, b]) => [r, clean(b)])),
+    learnedScores: S.catalog.assess || {},
+    noVision: [...(S.noVision || [])], noThink: [...(S.noThink || [])],
+    recentRuns: (S.history || []).slice(0, 12).map(d => ({ id: d.id, kind: d.kind || 'debate', status: d.status, at: new Date(d.createdAt).toISOString(), question: String(d.question).slice(0, 120), seatsLeft: d.seats ? d.seats.filter(x => x.status === 'active').length + '/' + d.seats.length : null })),
+    run: clean(rec),
+  };
+}
+async function exportDiagnostics(rec) {
+  rec = rec || S.current || S.history?.[0];
+  if (!rec) return toast('Nothing to export yet: run something first');
+  const json = JSON.stringify(diagnostics(rec), null, 1);
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
+  await shareFile(new File([json], `magi-diagnostics-${stamp}.json`, { type: 'application/json' }), 'MAGI diagnostics');
+}
+
 // ---------------------------------------------------------------- rendering
 let renderQueued = false;
 function refresh(rec) {
@@ -3756,6 +3896,7 @@ function patch(rec, turn) {
       if (el) el.innerHTML = bodyHTML(t);
     }
     pendingPatches.clear();
+    updateSeatStatus();
   });
   pendingPatches.set(turn.id, turn);
 }
@@ -3956,10 +4097,11 @@ function debateHTML(rec) {
     ${rec.parentId ? `<button class="btn sm" data-open="${rec.parentId}" style="margin:6px 0">↩ Follow-up to: ${esc(rec.parentQuestion.length > 60 ? rec.parentQuestion.slice(0, 60) + '…' : rec.parentQuestion)}</button>` : ''}
     <div class="q">${esc(rec.question)}</div>
     ${rec.repoData ? `<div class="small" style="margin:6px 0">📂 <a href="https://github.com/${esc(rec.repoData.repo)}" target="_blank" rel="noopener">${esc(rec.repoData.repo)}</a> <span class="muted">· ${rec.repoData.files.length} files read</span></div>` : ''}
-    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}</span>`).join('')}
+    <div class="chips">${rec.seats.map(s => `<span class="chip ${s.status === 'dropped' ? 'dropped' : ''}" style="--c:${s.color}"><span class="dot"></span>${esc(s.label)}: ${esc(s.name)}${sstHTML(rec, s)}</span>`).join('')}
     ${rec.moderator ? `<span class="chip" style="--c:${MOD_COLOR}"><span class="dot"></span>Moderator: ${esc(rec.moderator.name)}</span>` : ''}</div></div>`;
   h += '<!--ACTIONS-->'; // the buttons go at the top, under the question
   for (const n of rec.notices) h += `<div class="notice">⚠ ${esc(n)}</div>`;
+  h += fewSeatsHTML(rec);
   h += briefingHTML(rec);
   const crowd = crowding(rec);
   if (crowd.length) h += `<div class="notice">⚠ Same company in several seats (${esc(crowd.join(', '))}). Their agreement counts for less, so treat this verdict with caution.</div>`;
@@ -3990,7 +4132,7 @@ function debateHTML(rec) {
     }
     actions.push(`<button class="btn" data-act="share">Share</button>`);
     actions.push(`<button class="btn" data-act="toggleAll">${S.open.size ? 'Collapse all' : 'Expand all'}</button>`);
-    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>');
+    actions.push('<button class="btn" data-act="reask">✎ Edit &amp; redo</button>', '<button class="btn" data-act="diag">🩺 Diagnostics</button>');
   }
   h = h.replace('<!--ACTIONS-->', actions.length ? `<div class="actions top">${actions.join('')}</div>` : '');
   if (!running && S.buildDraft !== null) {
@@ -4009,7 +4151,7 @@ function debateHTML(rec) {
     h += `<div class="round-h">Round ${r.n} · ${esc(r.title)}</div>`;
     h += r.turns.map(turnHTML).join('');
   }
-  if (running) h += `<div class="sticky-actions"><button class="btn" data-act="reask">✎ Edit &amp; redo</button><button class="btn danger" data-act="stop">■ Stop debate</button></div>`;
+  if (running) h += stickyHTML(rec, 'Stop debate');
   return h;
 }
 
@@ -4493,6 +4635,8 @@ document.addEventListener('click', async e => {
     return;
   }
   if (act === 'testModels') return testModels();
+  if (act === 'diag') return exportDiagnostics(S.current);
+  if (act === 'fillSeats') return S.current && fillSeats(S.current);
   if (act === 'summarize') return summarizeNow(S.current);
   if (act === 'share') return S.current.kind === 'build' ? buildShare(S.current) : shareDebate(S.current);
   if (act === 'refreshModels') {
